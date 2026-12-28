@@ -48,6 +48,7 @@ import {
   updateMediaDetails,
   uploadHeroCoverPhoto,
   uploadMediaFile,
+  type UploadQualityMode,
 } from '../lib/galleryService';
 import {
   ALBUM_CATEGORIES,
@@ -141,6 +142,7 @@ export function AdminPanel({
   const [media, setMedia] = useState<MediaItem[]>([]);
   const [admins, setAdmins] = useState<AdminUser[]>([]);
   const [loadingData, setLoadingData] = useState(false);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const showNotice = useCallback((type: 'success' | 'error', text: string) => {
@@ -197,6 +199,7 @@ export function AdminPanel({
       showNotice('error', getReadableErrorMessage(err));
     } finally {
       setLoadingData(false);
+      setHasLoadedOnce(true);
     }
   }, [showNotice]);
 
@@ -469,7 +472,7 @@ export function AdminPanel({
           </div>
         )}
 
-        {loadingData ? (
+        {loadingData && !hasLoadedOnce ? (
           <div className="py-16 text-center text-sm text-[#655d54]">
             Loading albums and memories...
           </div>
@@ -547,9 +550,11 @@ function UploadSection({
   const [selectedAlbumId, setSelectedAlbumId] = useState<string>(albums[0]?.id ?? '');
   const [visibility, setVisibility] = useState<Visibility>('public');
   const [defaultDate, setDefaultDate] = useState('');
-  const [optimizeImages, setOptimizeImages] = useState(true);
+  const [qualityMode, setQualityMode] = useState<UploadQualityMode>('web');
   const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [showAllQueue, setShowAllQueue] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [etaText, setEtaText] = useState('');
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cancelRef = useRef(false);
@@ -612,22 +617,43 @@ function UploadSection({
     if (pending.length === 0) return;
 
     setUploading(true);
+    setEtaText('');
     cancelRef.current = false;
     const startTime = performance.now();
     let successCount = 0;
     let errorCount = 0;
     let consecutiveConfigErrors = 0;
     let abortedForConfig: string | null = null;
+    let firstErrorMsg: string | null = null;
     let coverCandidate: MediaItem | null = null;
 
-    // Upload up to 4 files in parallel (browser HTTP/2 multiplexes cleanly)
-    const CONCURRENCY = pending.some((p) => p.isVideo) ? 3 : 4;
+    // 8 parallel uploads for photos (single multipart call each, zero per-file permission overhead)
+    const CONCURRENCY = pending.some((p) => p.isVideo) ? 4 : 8;
     let cursor = 0;
+
+    const updateEta = () => {
+      const finished = successCount + errorCount;
+      if (finished < 2 || finished >= pending.length) {
+        setEtaText('');
+        return;
+      }
+      const elapsedSec = (performance.now() - startTime) / 1000;
+      const rate = finished / Math.max(0.1, elapsedSec);
+      const remainingSec = Math.max(1, Math.round((pending.length - finished) / rate));
+      setEtaText(
+        remainingSec >= 60
+          ? `~${Math.ceil(remainingSec / 60)}m left`
+          : `~${remainingSec}s left`
+      );
+    };
 
     const uploadWorker = async () => {
       while (cursor < pending.length && !cancelRef.current) {
         const idx = cursor++;
         const item = pending[idx];
+        let lastStage: QueueItem['status'] = 'preparing';
+        let lastPct = 0;
+
         setQueue((prev) =>
           prev.map((q) =>
             q.id === item.id ? { ...q, status: 'preparing', progress: 2, error: undefined } : q
@@ -641,9 +667,13 @@ function UploadSection({
             caption: item.caption,
             takenDate: item.takenDate,
             visibility,
-            optimizeImages,
+            qualityMode,
             deferAlbumUpdate: true,
             onProgress: (pct, stage) => {
+              // Throttle React re-renders during large parallel batches
+              if (stage === lastStage && pct < 100 && pct - lastPct < 15) return;
+              lastStage = stage;
+              lastPct = pct;
               setQueue((prev) =>
                 prev.map((q) => (q.id === item.id ? { ...q, status: stage, progress: pct } : q))
               );
@@ -657,9 +687,12 @@ function UploadSection({
             prev.map((q) => (q.id === item.id ? { ...q, status: 'done', progress: 100 } : q))
           );
           successCount += 1;
+          updateEta();
         } catch (err) {
           errorCount += 1;
+          updateEta();
           const msg = getReadableErrorMessage(err);
+          if (!firstErrorMsg) firstErrorMsg = msg;
           const isAuthError = err instanceof DriveAuthError;
           if (isAuthError) {
             onDriveAuthFailure();
@@ -668,7 +701,7 @@ function UploadSection({
           } else {
             const rawMsg = err instanceof Error ? err.message : String(err);
             const isConfigError =
-              rawMsg.includes('storage quota') || rawMsg.includes('Google Drive error:');
+              rawMsg.includes('storage quota') || rawMsg.includes('Google Drive error:') || rawMsg.includes('Google Drive API');
             if (isConfigError) {
               consecutiveConfigErrors += 1;
               if (consecutiveConfigErrors >= 3 && successCount === 0) {
@@ -701,6 +734,7 @@ function UploadSection({
     const elapsedSec = ((performance.now() - startTime) / 1000).toFixed(1);
     const wasCanceled = cancelRef.current;
     cancelRef.current = false;
+    setEtaText('');
     setUploading(false);
     await onUploaded();
     if (abortedForConfig) {
@@ -718,7 +752,9 @@ function UploadSection({
     } else if (errorCount > 0) {
       showNotice(
         'error',
-        `Uploaded ${successCount} file(s), ${errorCount} failed. Check the item message below.`
+        firstErrorMsg
+          ? `Uploaded ${successCount} file(s), ${errorCount} failed: ${firstErrorMsg}`
+          : `Uploaded ${successCount} file(s), ${errorCount} failed. Check the item message below.`
       );
     }
   };
@@ -788,12 +824,13 @@ function UploadSection({
         <label className="space-y-1.5 text-sm">
           <span className="font-medium text-[#26221e]">Upload Speed & Quality</span>
           <select
-            value={optimizeImages ? 'fast' : 'original'}
-            onChange={(e) => setOptimizeImages(e.target.value === 'fast')}
+            value={qualityMode}
+            onChange={(e) => setQualityMode(e.target.value as UploadQualityMode)}
             disabled={uploading}
             className="w-full px-3 py-2.5 text-sm bg-[#faf8f4] border border-[#e4ddd2] rounded-lg text-[#26221e]"
           >
-            <option value="fast">Fast High Quality (2560px JPEG)</option>
+            <option value="web">Fastest (2048px JPEG, ~500 KB)</option>
+            <option value="high">High Quality (2560px JPEG)</option>
             <option value="original">Original File (uncompressed)</option>
           </select>
         </label>
@@ -850,6 +887,7 @@ function UploadSection({
                 {queue.some((q) => q.status === 'error')
                   ? ` · ${queue.filter((q) => q.status === 'error').length} failed`
                   : ''}
+                {uploading && etaText ? ` · ${etaText}` : ''}
               </span>
             </h2>
             <div className="flex items-center gap-2.5">
@@ -882,7 +920,13 @@ function UploadSection({
                 className="inline-flex items-center gap-2 px-5 py-2 text-sm font-medium text-[#faf8f4] bg-[#5e4b3a] hover:bg-[#493a2c] rounded-lg transition-colors cursor-pointer disabled:opacity-50"
               >
                 <Upload className="w-4 h-4" />
-                <span>{uploading ? 'Uploading...' : 'Upload All'}</span>
+                <span>
+                  {uploading
+                    ? 'Uploading...'
+                    : !queue.some((q) => q.status === 'queued') && queue.some((q) => q.status === 'error')
+                    ? `Retry Failed (${queue.filter((q) => q.status === 'error').length})`
+                    : 'Upload All'}
+                </span>
               </button>
             </div>
           </div>
@@ -903,7 +947,15 @@ function UploadSection({
           )}
 
           <div className="space-y-3">
-            {queue.map((item) => (
+            {(() => {
+              const sorted = [...queue].sort((a, b) => {
+                const rank = (s: QueueItem['status']) =>
+                  s === 'error' ? 0 : s === 'uploading' || s === 'preparing' || s === 'saving' ? 1 : s === 'queued' ? 2 : 3;
+                return rank(a.status) - rank(b.status);
+              });
+              const maxVisible = showAllQueue ? sorted.length : Math.max(24, sorted.filter((q) => q.status === 'error' || q.status === 'uploading' || q.status === 'preparing' || q.status === 'saving').length);
+              return sorted.slice(0, maxVisible);
+            })().map((item) => (
               <div
                 key={item.id}
                 className="flex flex-col sm:flex-row gap-4 p-4 bg-white border border-[#e4ddd2] rounded-2xl"
@@ -992,6 +1044,17 @@ function UploadSection({
                 </div>
               </div>
             ))}
+            {queue.length > 24 && (
+              <div className="text-center pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAllQueue((v) => !v)}
+                  className="px-4 py-2 text-xs font-medium text-[#5e4b3a] bg-[#f2ede5] hover:bg-[#e7dfd3] rounded-lg cursor-pointer"
+                >
+                  {showAllQueue ? 'Show fewer items' : `Show all ${queue.length} items`}
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

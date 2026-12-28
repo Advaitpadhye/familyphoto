@@ -12,11 +12,13 @@ const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const MULTIPART_THRESHOLD_BYTES = 5 * 1024 * 1024; // 5 MB
 
-// In-memory folder cache + in-flight deduplication so parallel uploads create only one folder
+// In-memory folder & permission cache + in-flight deduplication so parallel uploads make 1 call per folder
 let cachedRootFolderId: string | null = null;
 let inFlightRootFolder: Promise<string> | null = null;
 const cachedAlbumFolders = new Map<string, string>();
 const inFlightAlbumFolders = new Map<string, Promise<string>>();
+const publicSharedFolders = new Set<string>();
+const inFlightPublicFolders = new Map<string, Promise<void>>();
 
 export class DriveAuthError extends Error {
   constructor(message = 'Your Google Drive session expired. Please reconnect Google Drive to continue.') {
@@ -63,8 +65,24 @@ async function parseDriveError(res: Response): Promise<Error> {
   if (res.status === 403 && details.toLowerCase().includes('storage quota')) {
     return new Error('Your Google Drive storage quota is full.');
   }
+  if (
+    res.status === 403 &&
+    (details.toLowerCase().includes('has not been used in project') ||
+      details.toLowerCase().includes('is disabled'))
+  ) {
+    return new Error(
+      'Google Drive API is not enabled yet for this project. Enable "Google Drive API" in Google Cloud Console (project strong-setup-dg33w) and retry.'
+    );
+  }
   if (res.status === 403 && details.toLowerCase().includes('insufficient')) {
     return new DriveAuthError('Google Drive permission is missing. Please reconnect Google Drive and allow file access.');
+  }
+  if (res.status === 429 || res.status >= 500) {
+    return new Error(
+      details
+        ? `Google Drive error (${res.status}): ${details}`
+        : `Google Drive request failed (${res.status}).`
+    );
   }
   return new Error(details ? `Google Drive error: ${details}` : `Google Drive request failed (${res.status}).`);
 }
@@ -138,59 +156,131 @@ export async function ensureRootFolder(token: string): Promise<string> {
   return inFlightRootFolder;
 }
 
+export async function ensureFolderPublic(token: string, folderId: string): Promise<void> {
+  if (publicSharedFolders.has(folderId)) return;
+  const inflight = inFlightPublicFolders.get(folderId);
+  if (inflight) return inflight;
+
+  const promise = grantPublicViewPermission(token, folderId)
+    .then(() => {
+      publicSharedFolders.add(folderId);
+    })
+    .finally(() => {
+      inFlightPublicFolders.delete(folderId);
+    });
+
+  inFlightPublicFolders.set(folderId, promise);
+  return promise;
+}
+
 export async function ensureAlbumFolder(
   token: string,
   albumId: string,
-  albumTitle: string
+  albumTitle: string,
+  makePublic = true
 ): Promise<string> {
-  const cached = cachedAlbumFolders.get(albumId);
-  if (cached) return cached;
+  const safeAlbumKey = albumId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const cacheKey = makePublic ? safeAlbumKey : `${safeAlbumKey}_hidden`;
 
-  const existingPromise = inFlightAlbumFolders.get(albumId);
+  const cached = cachedAlbumFolders.get(cacheKey);
+  if (cached) {
+    if (makePublic) await ensureFolderPublic(token, cached);
+    return cached;
+  }
+
+  const existingPromise = inFlightAlbumFolders.get(cacheKey);
   if (existingPromise) return existingPromise;
 
   const promise = (async () => {
     const rootId = await ensureRootFolder(token);
-    const safeAlbumKey = albumId.replace(/[^a-zA-Z0-9_-]/g, '');
     const existing = await findFolder(
       token,
-      `mimeType='${FOLDER_MIME}' and trashed=false and '${rootId}' in parents and appProperties has { key='albumId' and value='${safeAlbumKey}' }`
+      `mimeType='${FOLDER_MIME}' and trashed=false and '${rootId}' in parents and appProperties has { key='albumId' and value='${cacheKey}' }`
     );
+    let folderId: string;
     if (existing) {
-      cachedAlbumFolders.set(albumId, existing);
-      return existing;
+      folderId = existing;
+    } else {
+      const folderName = makePublic
+        ? albumTitle.slice(0, 100) || 'Album'
+        : `${albumTitle.slice(0, 88) || 'Album'} (Hidden)`;
+      folderId = await createFolder(token, folderName, rootId, {
+        ofmRole: makePublic ? 'album' : 'album_hidden',
+        albumId: cacheKey,
+      });
     }
-    const created = await createFolder(token, albumTitle.slice(0, 100) || 'Album', rootId, {
-      ofmRole: 'album',
-      albumId: safeAlbumKey,
-    });
-    cachedAlbumFolders.set(albumId, created);
-    return created;
+    if (makePublic) {
+      await ensureFolderPublic(token, folderId);
+    }
+    cachedAlbumFolders.set(cacheKey, folderId);
+    return folderId;
   })().finally(() => {
-    inFlightAlbumFolders.delete(albumId);
+    inFlightAlbumFolders.delete(cacheKey);
   });
 
-  inFlightAlbumFolders.set(albumId, promise);
+  inFlightAlbumFolders.set(cacheKey, promise);
   return promise;
 }
 
-async function grantPublicViewPermission(token: string, fileId: string): Promise<void> {
-  const res = await fetch(`${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}/permissions`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      role: 'reader',
-      type: 'anyone',
-    }),
-  });
-  if (!res.ok) {
-    // Still report auth failures cleanly
-    if (res.status === 401) throw new DriveAuthError();
-    throw await parseDriveError(res);
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function isTransientDriveError(err: unknown): boolean {
+  if (err instanceof DriveAuthError) return false;
+  if (err instanceof TypeError) return true; // Network / fetch blip
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  if (msg.includes('storage quota is full')) return false;
+  if (msg.includes('api is not enabled')) return false;
+  return (
+    msg.includes('rate limit') ||
+    msg.includes('ratelimitexceeded') ||
+    msg.includes('userratelimitexceeded') ||
+    msg.includes('internal error') ||
+    msg.includes('backend error') ||
+    msg.includes('network error') ||
+    msg.includes('(429)') ||
+    msg.includes('(500)') ||
+    msg.includes('(502)') ||
+    msg.includes('(503)') ||
+    msg.includes('(504)')
+  );
+}
+
+async function retryWithBackoff<T>(fn: () => Promise<T>, maxRetries = 3): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= maxRetries || !isTransientDriveError(err)) {
+        throw err;
+      }
+      const jitter = Math.floor(Math.random() * 400);
+      await sleep(800 * Math.pow(2, attempt) + jitter);
+      attempt += 1;
+    }
   }
+}
+
+async function grantPublicViewPermission(token: string, fileId: string): Promise<void> {
+  await retryWithBackoff(async () => {
+    const res = await fetch(`${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}/permissions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        role: 'reader',
+        type: 'anyone',
+      }),
+    });
+    if (!res.ok) {
+      if (res.status === 401) throw new DriveAuthError();
+      throw await parseDriveError(res);
+    }
+  });
 }
 
 async function uploadMultipart(
@@ -199,33 +289,35 @@ async function uploadMultipart(
   data: Blob | File,
   contentType: string
 ): Promise<string> {
-  const boundary = `ofm_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-  const metaPart = JSON.stringify(metadata);
+  return retryWithBackoff(async () => {
+    const boundary = `ofm_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const metaPart = JSON.stringify(metadata);
 
-  const body = new Blob(
-    [
-      `--${boundary}\r\n`,
-      `Content-Type: application/json; charset=UTF-8\r\n\r\n`,
-      metaPart,
-      `\r\n--${boundary}\r\n`,
-      `Content-Type: ${contentType}\r\n\r\n`,
-      data,
-      `\r\n--${boundary}--`,
-    ],
-    { type: `multipart/related; boundary=${boundary}` }
-  );
+    const body = new Blob(
+      [
+        `--${boundary}\r\n`,
+        `Content-Type: application/json; charset=UTF-8\r\n\r\n`,
+        metaPart,
+        `\r\n--${boundary}\r\n`,
+        `Content-Type: ${contentType}\r\n\r\n`,
+        data,
+        `\r\n--${boundary}--`,
+      ],
+      { type: `multipart/related; boundary=${boundary}` }
+    );
 
-  const res = await fetch(`${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': `multipart/related; boundary=${boundary}`,
-    },
-    body,
+    const res = await fetch(`${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body,
+    });
+    if (!res.ok) throw await parseDriveError(res);
+    const json = (await res.json()) as { id: string };
+    return json.id;
   });
-  if (!res.ok) throw await parseDriveError(res);
-  const json = (await res.json()) as { id: string };
-  return json.id;
 }
 
 async function uploadResumableWithProgress(
@@ -235,49 +327,51 @@ async function uploadResumableWithProgress(
   contentType: string,
   onProgress?: (pct: number) => void
 ): Promise<string> {
-  const initRes = await fetch(`${DRIVE_UPLOAD_BASE}/files?uploadType=resumable&fields=id`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json; charset=UTF-8',
-      'X-Upload-Content-Type': contentType,
-      'X-Upload-Content-Length': String(data.size),
-    },
-    body: JSON.stringify(metadata),
-  });
-  if (!initRes.ok) throw await parseDriveError(initRes);
-  const sessionUrl = initRes.headers.get('Location');
-  if (!sessionUrl) {
-    throw new Error('Google Drive did not return an upload URL.');
-  }
+  return retryWithBackoff(async () => {
+    const initRes = await fetch(`${DRIVE_UPLOAD_BASE}/files?uploadType=resumable&fields=id`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': contentType,
+        'X-Upload-Content-Length': String(data.size),
+      },
+      body: JSON.stringify(metadata),
+    });
+    if (!initRes.ok) throw await parseDriveError(initRes);
+    const sessionUrl = initRes.headers.get('Location');
+    if (!sessionUrl) {
+      throw new Error('Google Drive did not return an upload URL.');
+    }
 
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('PUT', sessionUrl, true);
-    xhr.setRequestHeader('Content-Type', contentType);
-    xhr.upload.onprogress = (evt) => {
-      if (evt.lengthComputable && onProgress) {
-        onProgress(Math.round((evt.loaded / evt.total) * 100));
-      }
-    };
-    xhr.onload = () => {
-      if (xhr.status === 401) {
-        reject(new DriveAuthError());
-        return;
-      }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        try {
-          const json = JSON.parse(xhr.responseText) as { id: string };
-          resolve(json.id);
-        } catch {
-          reject(new Error('Could not read uploaded file ID from Google Drive.'));
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', sessionUrl, true);
+      xhr.setRequestHeader('Content-Type', contentType);
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && onProgress) {
+          onProgress(Math.round((evt.loaded / evt.total) * 100));
         }
-      } else {
-        reject(new Error(`Google Drive upload failed (${xhr.status}).`));
-      }
-    };
-    xhr.onerror = () => reject(new Error('Network error while uploading to Google Drive.'));
-    xhr.send(data);
+      };
+      xhr.onload = () => {
+        if (xhr.status === 401) {
+          reject(new DriveAuthError());
+          return;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            const json = JSON.parse(xhr.responseText) as { id: string };
+            resolve(json.id);
+          } catch {
+            reject(new Error('Could not read uploaded file ID from Google Drive.'));
+          }
+        } else {
+          reject(new Error(`Google Drive upload failed (${xhr.status}).`));
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error while uploading to Google Drive.'));
+      xhr.send(data);
+    });
   });
 }
 
@@ -288,9 +382,21 @@ export async function uploadFileToDrive(params: {
   data: Blob | File;
   contentType: string;
   isVideo: boolean;
+  folderAlreadyPublic?: boolean;
+  skipPublicPermission?: boolean;
   onProgress?: (pct: number) => void;
 }): Promise<DriveUploadResult> {
-  const { token, folderId, fileName, data, contentType, isVideo, onProgress } = params;
+  const {
+    token,
+    folderId,
+    fileName,
+    data,
+    contentType,
+    isVideo,
+    folderAlreadyPublic = false,
+    skipPublicPermission = false,
+    onProgress,
+  } = params;
   const metadata = {
     name: fileName.slice(0, 120),
     parents: [folderId],
@@ -300,16 +406,18 @@ export async function uploadFileToDrive(params: {
   let fileId: string;
   if (data.size < MULTIPART_THRESHOLD_BYTES) {
     fileId = await uploadMultipart(token, metadata, data, contentType);
-    onProgress?.(95);
+    onProgress?.(folderAlreadyPublic || skipPublicPermission ? 100 : 95);
   } else {
     fileId = await uploadResumableWithProgress(token, metadata, data, contentType, (pct) => {
-      onProgress?.(Math.min(95, pct));
+      onProgress?.(folderAlreadyPublic || skipPublicPermission ? pct : Math.min(95, pct));
     });
   }
 
-  // Make the uploaded photo/video viewable by family visitors with no login
-  await grantPublicViewPermission(token, fileId);
-  onProgress?.(100);
+  // Only set per-file permissions when the parent folder isn't already shared publicly
+  if (!folderAlreadyPublic && !skipPublicPermission) {
+    await grantPublicViewPermission(token, fileId);
+    onProgress?.(100);
+  }
 
   return {
     fileId,
@@ -339,4 +447,6 @@ export function clearDriveFolderCache(): void {
   inFlightRootFolder = null;
   cachedAlbumFolders.clear();
   inFlightAlbumFolders.clear();
+  publicSharedFolders.clear();
+  inFlightPublicFolders.clear();
 }

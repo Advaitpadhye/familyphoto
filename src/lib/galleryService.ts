@@ -157,10 +157,66 @@ function canvasToJpegBlob(canvas: HTMLCanvasElement, quality: number): Promise<B
 async function prepareImageForDrive(
   file: File,
   optimizeFull = false,
-  maxFullDimension = 2560
+  maxFullDimension = 2048,
+  jpegQuality = 0.8
 ): Promise<ImagePrepResult> {
   if (!file.type.startsWith('image/')) {
     return { width: 0, height: 0, thumbnailBlob: null, optimizedBlob: null };
+  }
+  if (file.type === 'image/gif' || file.type === 'image/svg+xml') {
+    return { width: 0, height: 0, thumbnailBlob: null, optimizedBlob: null };
+  }
+
+  // Fast off-main-thread decode when supported (Chrome/Edge/Firefox/modern Safari)
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      const width = bitmap.width || 0;
+      const height = bitmap.height || 0;
+      const maxDim = Math.max(width, height);
+      const shouldOptimize =
+        optimizeFull && (maxDim > maxFullDimension || file.size > 700 * 1024);
+
+      if (!shouldOptimize || width === 0 || height === 0) {
+        bitmap.close();
+        return { width, height, thumbnailBlob: null, optimizedBlob: null };
+      }
+
+      const scale = Math.min(1, maxFullDimension / maxDim);
+      const finalW = Math.max(1, Math.round(width * scale));
+      const finalH = Math.max(1, Math.round(height * scale));
+      let candidateFull: Blob | null = null;
+
+      if (typeof OffscreenCanvas !== 'undefined') {
+        const off = new OffscreenCanvas(finalW, finalH);
+        const ctx = off.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(bitmap, 0, 0, finalW, finalH);
+          candidateFull = await off.convertToBlob({ type: 'image/jpeg', quality: jpegQuality });
+        }
+      } else {
+        const canvas = document.createElement('canvas');
+        canvas.width = finalW;
+        canvas.height = finalH;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(bitmap, 0, 0, finalW, finalH);
+          candidateFull = await canvasToJpegBlob(canvas, jpegQuality);
+        }
+      }
+      bitmap.close();
+
+      const useOptimized = Boolean(candidateFull && candidateFull.size < file.size * 0.92);
+      return {
+        width: useOptimized ? finalW : width,
+        height: useOptimized ? finalH : height,
+        thumbnailBlob: null,
+        optimizedBlob: useOptimized ? candidateFull : null,
+        optimizedContentType: useOptimized ? 'image/jpeg' : undefined,
+      };
+    } catch {
+      // Fall through to HTMLImageElement decoder
+    }
   }
 
   return new Promise((resolve) => {
@@ -169,16 +225,9 @@ async function prepareImageForDrive(
     img.onload = async () => {
       const width = img.naturalWidth || 0;
       const height = img.naturalHeight || 0;
-
-      if (file.type === 'image/gif' || file.type === 'image/svg+xml' || width === 0 || height === 0) {
-        URL.revokeObjectURL(objectUrl);
-        resolve({ width, height, thumbnailBlob: null, optimizedBlob: null });
-        return;
-      }
-
       const maxDim = Math.max(width, height);
       const shouldOptimizeFull =
-        optimizeFull && (maxDim > maxFullDimension || file.size > 1.2 * 1024 * 1024);
+        optimizeFull && width > 0 && height > 0 && (maxDim > maxFullDimension || file.size > 700 * 1024);
 
       if (!shouldOptimizeFull) {
         URL.revokeObjectURL(objectUrl);
@@ -200,10 +249,10 @@ async function prepareImageForDrive(
       }
 
       ctx.drawImage(img, 0, 0, finalW, finalH);
-      const candidateFull = await canvasToJpegBlob(canvas, 0.85);
+      const candidateFull = await canvasToJpegBlob(canvas, jpegQuality);
       URL.revokeObjectURL(objectUrl);
 
-      const useOptimized = Boolean(candidateFull && candidateFull.size < file.size * 0.9);
+      const useOptimized = Boolean(candidateFull && candidateFull.size < file.size * 0.92);
       resolve({
         width: useOptimized ? finalW : width,
         height: useOptimized ? finalH : height,
@@ -509,8 +558,8 @@ export async function createAlbum(
 
   if (input.coverFile) {
     const token = requireDriveToken();
-    const folderId = await ensureAlbumFolder(token, albumId, input.title);
-    const prep = await prepareImageForDrive(input.coverFile, true, 1600);
+    const folderId = await ensureAlbumFolder(token, albumId, input.title, true);
+    const prep = await prepareImageForDrive(input.coverFile, true, 1600, 0.82);
     const uploaded = await uploadFileToDrive({
       token,
       folderId,
@@ -518,6 +567,7 @@ export async function createAlbum(
       data: prep.optimizedBlob || input.coverFile,
       contentType: prep.optimizedContentType || input.coverFile.type,
       isVideo: false,
+      folderAlreadyPublic: true,
       onProgress,
     });
     coverUrl = uploaded.viewUrl;
@@ -585,8 +635,8 @@ export async function updateAlbumCoverFile(
   onProgress?: (pct: number) => void
 ): Promise<{ coverUrl: string; coverThumbUrl: string; coverStoragePath: string }> {
   const token = requireDriveToken();
-  const folderId = await ensureAlbumFolder(token, album.id, album.title);
-  const prep = await prepareImageForDrive(file, true, 1600);
+  const folderId = await ensureAlbumFolder(token, album.id, album.title, true);
+  const prep = await prepareImageForDrive(file, true, 1600, 0.82);
   const uploaded = await uploadFileToDrive({
     token,
     folderId,
@@ -594,6 +644,7 @@ export async function updateAlbumCoverFile(
     data: prep.optimizedBlob || file,
     contentType: prep.optimizedContentType || file.type,
     isVideo: false,
+    folderAlreadyPublic: true,
     onProgress,
   });
 
@@ -669,6 +720,8 @@ export async function deleteAlbumAndMedia(album: Album, albumMedia: MediaItem[])
 // Admin Mutations: Media Upload to Google Drive (5 TB), Edit, Move, Delete
 // =========================================================================
 
+export type UploadQualityMode = 'web' | 'high' | 'original';
+
 export interface UploadMediaInput {
   file: File;
   album: Album;
@@ -677,6 +730,7 @@ export interface UploadMediaInput {
   takenDate: string;
   visibility: Visibility;
   optimizeImages?: boolean;
+  qualityMode?: UploadQualityMode;
   deferAlbumUpdate?: boolean;
   onProgress?: (pct: number, stage: 'preparing' | 'uploading' | 'saving') => void;
 }
@@ -709,7 +763,15 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
   if (!uid) throw new Error('You must be signed in as admin.');
   const token = requireDriveToken();
 
-  const { file, album, onProgress, optimizeImages = false, deferAlbumUpdate = false } = input;
+  const {
+    file,
+    album,
+    onProgress,
+    optimizeImages = true,
+    qualityMode,
+    deferAlbumUpdate = false,
+  } = input;
+  const resolvedMode: UploadQualityMode = qualityMode ?? (optimizeImages ? 'web' : 'original');
   const isVideo = file.type.startsWith('video/');
   const isImage = file.type.startsWith('image/');
   if (!isVideo && !isImage) {
@@ -721,6 +783,7 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
 
   onProgress?.(4, 'preparing');
 
+  const isPublic = input.visibility === 'public';
   const mediaId = generateId('mem');
   let width = 0;
   let height = 0;
@@ -729,8 +792,14 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
   let uploadContentType = file.type;
   let uploadName = sanitizeFilename(file.name);
 
+  // Kick off folder lookup/sharing in parallel with local image resizing
+  const folderPromise = ensureAlbumFolder(token, album.id, album.title, isPublic);
+
   if (isImage) {
-    const prep = await prepareImageForDrive(file, optimizeImages, 2560);
+    const shouldOptimize = resolvedMode !== 'original';
+    const maxDim = resolvedMode === 'high' ? 2560 : 2048;
+    const jpegQ = resolvedMode === 'high' ? 0.85 : 0.8;
+    const prep = await prepareImageForDrive(file, shouldOptimize, maxDim, jpegQ);
     width = prep.width;
     height = prep.height;
     if (prep.optimizedBlob && prep.optimizedContentType) {
@@ -745,10 +814,9 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
     videoThumbBlob = prep.thumbnailBlob;
   }
 
-  const folderId = await ensureAlbumFolder(token, album.id, album.title);
+  const folderId = await folderPromise;
 
-  // Photos only need ONE upload — Google Drive CDN serves instant =w800 thumbnails automatically!
-  // Videos upload the video + captured poster frame concurrently.
+  // Public album folder is already shared once — zero per-file /permissions round-trips!
   const mainUploadPromise = uploadFileToDrive({
     token,
     folderId,
@@ -756,6 +824,8 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
     data: uploadData,
     contentType: uploadContentType,
     isVideo,
+    folderAlreadyPublic: isPublic,
+    skipPublicPermission: !isPublic,
     onProgress: (pct) => onProgress?.(Math.round(8 + pct * 0.84), 'uploading'),
   });
 
@@ -767,6 +837,8 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
         data: videoThumbBlob,
         contentType: 'image/jpeg',
         isVideo: false,
+        folderAlreadyPublic: isPublic,
+        skipPublicPermission: !isPublic,
       })
     : Promise.resolve(null);
 
