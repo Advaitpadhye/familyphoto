@@ -15,19 +15,20 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
-  deleteObject,
-  getDownloadURL,
-  ref,
-  uploadBytesResumable,
-  type UploadTaskSnapshot,
-} from 'firebase/storage';
+  deleteFileFromDrive,
+  DriveAuthError,
+  ensureAlbumFolder,
+  ensureRootFolder,
+  extractDriveFileId,
+  uploadFileToDrive,
+} from './driveStorage';
 import {
   auth,
   BOOTSTRAPPED_ADMIN_EMAIL,
   db,
+  getCachedDriveAccessToken,
   handleFirestoreError,
   OperationType,
-  storage,
 } from './firebase';
 import {
   ALBUM_CATEGORIES,
@@ -41,6 +42,16 @@ import {
   type SiteSettings,
   type Visibility,
 } from '../types/gallery';
+
+function requireDriveToken(): string {
+  const token = getCachedDriveAccessToken();
+  if (!token) {
+    throw new DriveAuthError(
+      'Please click "Connect Google Drive" before uploading or deleting files.'
+    );
+  }
+  return token;
+}
 
 function toDate(value: unknown): Date | null {
   if (!value) return null;
@@ -126,67 +137,90 @@ function sortByCreatedDesc<T extends { createdAt: Date | null }>(items: T[]): T[
 }
 
 // =========================================================================
-// Client-side image thumbnail generation & dimension measurement
+// Client-side image optimization & video poster frame capture
 // =========================================================================
 
 interface ImagePrepResult {
   width: number;
   height: number;
   thumbnailBlob: Blob | null;
+  optimizedBlob?: Blob | null;
+  optimizedContentType?: string;
 }
 
-async function prepareImageThumbnail(file: File, maxDimension = 800): Promise<ImagePrepResult> {
+function canvasToJpegBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    canvas.toBlob((blob) => resolve(blob), 'image/jpeg', quality);
+  });
+}
+
+async function prepareImageForDrive(
+  file: File,
+  optimizeFull = false,
+  maxFullDimension = 2560
+): Promise<ImagePrepResult> {
   if (!file.type.startsWith('image/')) {
-    return { width: 0, height: 0, thumbnailBlob: null };
+    return { width: 0, height: 0, thumbnailBlob: null, optimizedBlob: null };
   }
 
   return new Promise((resolve) => {
     const objectUrl = URL.createObjectURL(file);
     const img = new Image();
-    img.onload = () => {
+    img.onload = async () => {
       const width = img.naturalWidth || 0;
       const height = img.naturalHeight || 0;
 
-      // Skip thumbnail generation for animated GIFs or tiny SVGs
       if (file.type === 'image/gif' || file.type === 'image/svg+xml' || width === 0 || height === 0) {
         URL.revokeObjectURL(objectUrl);
-        resolve({ width, height, thumbnailBlob: null });
+        resolve({ width, height, thumbnailBlob: null, optimizedBlob: null });
         return;
       }
 
-      const scale = Math.min(1, maxDimension / Math.max(width, height));
-      const targetW = Math.max(1, Math.round(width * scale));
-      const targetH = Math.max(1, Math.round(height * scale));
+      const maxDim = Math.max(width, height);
+      const shouldOptimizeFull =
+        optimizeFull && (maxDim > maxFullDimension || file.size > 1.2 * 1024 * 1024);
 
+      if (!shouldOptimizeFull) {
+        URL.revokeObjectURL(objectUrl);
+        resolve({ width, height, thumbnailBlob: null, optimizedBlob: null });
+        return;
+      }
+
+      const fullScale = Math.min(1, maxFullDimension / maxDim);
+      const finalW = Math.max(1, Math.round(width * fullScale));
+      const finalH = Math.max(1, Math.round(height * fullScale));
       const canvas = document.createElement('canvas');
-      canvas.width = targetW;
-      canvas.height = targetH;
+      canvas.width = finalW;
+      canvas.height = finalH;
       const ctx = canvas.getContext('2d');
       if (!ctx) {
         URL.revokeObjectURL(objectUrl);
-        resolve({ width, height, thumbnailBlob: null });
+        resolve({ width, height, thumbnailBlob: null, optimizedBlob: null });
         return;
       }
 
-      ctx.drawImage(img, 0, 0, targetW, targetH);
-      canvas.toBlob(
-        (blob) => {
-          URL.revokeObjectURL(objectUrl);
-          resolve({ width, height, thumbnailBlob: blob });
-        },
-        'image/jpeg',
-        0.82
-      );
+      ctx.drawImage(img, 0, 0, finalW, finalH);
+      const candidateFull = await canvasToJpegBlob(canvas, 0.85);
+      URL.revokeObjectURL(objectUrl);
+
+      const useOptimized = Boolean(candidateFull && candidateFull.size < file.size * 0.9);
+      resolve({
+        width: useOptimized ? finalW : width,
+        height: useOptimized ? finalH : height,
+        thumbnailBlob: null,
+        optimizedBlob: useOptimized ? candidateFull : null,
+        optimizedContentType: useOptimized ? 'image/jpeg' : undefined,
+      });
     };
     img.onerror = () => {
       URL.revokeObjectURL(objectUrl);
-      resolve({ width: 0, height: 0, thumbnailBlob: null });
+      resolve({ width: 0, height: 0, thumbnailBlob: null, optimizedBlob: null });
     };
     img.src = objectUrl;
   });
 }
 
-async function prepareVideoThumbnail(file: File, maxDimension = 800): Promise<ImagePrepResult> {
+async function prepareVideoThumbnail(file: File, maxDimension = 640): Promise<ImagePrepResult> {
   if (!file.type.startsWith('video/')) {
     return { width: 0, height: 0, thumbnailBlob: null };
   }
@@ -208,10 +242,9 @@ async function prepareVideoThumbnail(file: File, maxDimension = 800): Promise<Im
       resolve(result);
     };
 
-    // Never stall upload if a browser cannot decode a specific video codec
     const timeoutId = window.setTimeout(() => {
       finish({ width: video.videoWidth || 0, height: video.videoHeight || 0, thumbnailBlob: null });
-    }, 6000);
+    }, 3500);
 
     const captureFrame = () => {
       const width = video.videoWidth || 0;
@@ -236,7 +269,7 @@ async function prepareVideoThumbnail(file: File, maxDimension = 800): Promise<Im
         canvas.toBlob(
           (blob) => finish({ width, height, thumbnailBlob: blob }),
           'image/jpeg',
-          0.82
+          0.78
         );
       } catch {
         finish({ width, height, thumbnailBlob: null });
@@ -245,7 +278,6 @@ async function prepareVideoThumbnail(file: File, maxDimension = 800): Promise<Im
 
     video.onloadedmetadata = () => {
       const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-      // Seek slightly past frame 0 so fade-ins don't produce a black poster
       const targetTime = duration > 0.2 ? Math.min(0.6, duration * 0.15) : 0;
       if (targetTime > 0) {
         video.currentTime = targetTime;
@@ -260,45 +292,13 @@ async function prepareVideoThumbnail(file: File, maxDimension = 800): Promise<Im
   });
 }
 
-function uploadBlobWithProgress(
-  path: string,
-  data: Blob | File,
-  contentType: string,
-  onProgress?: (pct: number) => void
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const storageRef = ref(storage, path);
-    const task = uploadBytesResumable(storageRef, data, { contentType });
-    task.on(
-      'state_changed',
-      (snap: UploadTaskSnapshot) => {
-        if (onProgress && snap.totalBytes > 0) {
-          onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100));
-        }
-      },
-      (err) => reject(err),
-      async () => {
-        try {
-          const url = await getDownloadURL(task.snapshot.ref);
-          resolve(url);
-        } catch (err) {
-          reject(err);
-        }
-      }
-    );
-  });
-}
-
-async function safeDeleteStoragePath(path: string): Promise<void> {
-  if (!path) return;
+async function safeDeleteDriveAsset(token: string | null, storagePath: string): Promise<void> {
+  if (!token || !extractDriveFileId(storagePath)) return;
   try {
-    await deleteObject(ref(storage, path));
+    await deleteFileFromDrive(token, storagePath);
   } catch (err) {
-    // Ignore already-deleted object errors
-    const msg = err instanceof Error ? err.message : String(err);
-    if (!msg.includes('storage/object-not-found')) {
-      console.warn('Could not delete storage file:', path, msg);
-    }
+    if (err instanceof DriveAuthError) throw err;
+    console.warn('Could not delete Google Drive file:', storagePath, err);
   }
 }
 
@@ -306,7 +306,11 @@ async function safeDeleteStoragePath(path: string): Promise<void> {
 // Admin authorization helper
 // =========================================================================
 
-export async function checkIsAuthorizedAdmin(uid: string, email: string | null, emailVerified: boolean): Promise<boolean> {
+export async function checkIsAuthorizedAdmin(
+  uid: string,
+  email: string | null,
+  emailVerified: boolean
+): Promise<boolean> {
   if (!emailVerified) return false;
   if (email && email.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()) {
     return true;
@@ -343,7 +347,6 @@ export async function fetchSiteSettings(): Promise<SiteSettings> {
       updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : undefined,
     };
   } catch (error) {
-    // Gracefully fall back if settings doc hasn't been created yet or rules deny
     const msg = error instanceof Error ? error.message : String(error);
     if (msg.toLowerCase().includes('missing or insufficient permissions')) {
       handleFirestoreError(error, OperationType.GET, path);
@@ -417,10 +420,12 @@ export async function fetchAdmins(): Promise<AdminUser[]> {
 }
 
 // =========================================================================
-// Admin Mutations: Site Settings & Hero Cover
+// Admin Mutations: Site Settings & Hero Cover (Google Drive)
 // =========================================================================
 
-export async function saveSiteSettings(settings: Omit<SiteSettings, 'updatedAt' | 'updatedBy'>): Promise<void> {
+export async function saveSiteSettings(
+  settings: Omit<SiteSettings, 'updatedAt' | 'updatedBy'>
+): Promise<void> {
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error('You must be signed in as admin.');
   const path = 'settings/site';
@@ -453,18 +458,32 @@ export async function uploadHeroCoverPhoto(
   if (!file.type.startsWith('image/')) {
     throw new Error('Please choose an image file for the hero cover.');
   }
-  const safeName = sanitizeFilename(file.name);
-  const storagePath = `site/hero_${Date.now()}_${safeName}`;
-  const url = await uploadBlobWithProgress(storagePath, file, file.type, onProgress);
-  return { url, storagePath };
+  const token = requireDriveToken();
+  const rootId = await ensureRootFolder(token);
+  const prep = await prepareImageForDrive(file, true, 2560);
+  const uploadData = prep.optimizedBlob || file;
+  const contentType = prep.optimizedContentType || file.type;
+  const safeName = `hero_cover_${Date.now()}_${sanitizeFilename(file.name)}`;
+
+  const uploaded = await uploadFileToDrive({
+    token,
+    folderId: rootId,
+    fileName: safeName,
+    data: uploadData,
+    contentType,
+    isVideo: false,
+    onProgress,
+  });
+  return { url: uploaded.viewUrl, storagePath: uploaded.storagePath };
 }
 
 export async function deleteHeroCoverStorage(storagePath: string): Promise<void> {
-  await safeDeleteStoragePath(storagePath);
+  const token = getCachedDriveAccessToken();
+  await safeDeleteDriveAsset(token, storagePath);
 }
 
 // =========================================================================
-// Admin Mutations: Albums
+// Admin Mutations: Albums (Google Drive folders)
 // =========================================================================
 
 export interface CreateAlbumInput {
@@ -476,7 +495,10 @@ export interface CreateAlbumInput {
   coverFile?: File | null;
 }
 
-export async function createAlbum(input: CreateAlbumInput, onProgress?: (pct: number) => void): Promise<Album> {
+export async function createAlbum(
+  input: CreateAlbumInput,
+  onProgress?: (pct: number) => void
+): Promise<Album> {
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error('You must be signed in as admin.');
 
@@ -486,16 +508,21 @@ export async function createAlbum(input: CreateAlbumInput, onProgress?: (pct: nu
   let coverStoragePath = '';
 
   if (input.coverFile) {
-    const safeName = sanitizeFilename(input.coverFile.name);
-    coverStoragePath = `media/albums/${albumId}/cover_${Date.now()}_${safeName}`;
-    coverUrl = await uploadBlobWithProgress(coverStoragePath, input.coverFile, input.coverFile.type, onProgress);
-    const prep = await prepareImageThumbnail(input.coverFile, 800);
-    if (prep.thumbnailBlob) {
-      const thumbPath = `media/albums/${albumId}/cover_thumb_${Date.now()}.jpg`;
-      coverThumbUrl = await uploadBlobWithProgress(thumbPath, prep.thumbnailBlob, 'image/jpeg');
-    } else {
-      coverThumbUrl = coverUrl;
-    }
+    const token = requireDriveToken();
+    const folderId = await ensureAlbumFolder(token, albumId, input.title);
+    const prep = await prepareImageForDrive(input.coverFile, true, 1600);
+    const uploaded = await uploadFileToDrive({
+      token,
+      folderId,
+      fileName: `cover_${Date.now()}_${sanitizeFilename(input.coverFile.name)}`,
+      data: prep.optimizedBlob || input.coverFile,
+      contentType: prep.optimizedContentType || input.coverFile.type,
+      isVideo: false,
+      onProgress,
+    });
+    coverUrl = uploaded.viewUrl;
+    coverThumbUrl = uploaded.thumbUrl;
+    coverStoragePath = uploaded.storagePath;
   }
 
   const payload = {
@@ -557,28 +584,32 @@ export async function updateAlbumCoverFile(
   file: File,
   onProgress?: (pct: number) => void
 ): Promise<{ coverUrl: string; coverThumbUrl: string; coverStoragePath: string }> {
-  const safeName = sanitizeFilename(file.name);
-  const coverStoragePath = `media/albums/${album.id}/cover_${Date.now()}_${safeName}`;
-  const coverUrl = await uploadBlobWithProgress(coverStoragePath, file, file.type, onProgress);
-  const prep = await prepareImageThumbnail(file, 800);
-  let coverThumbUrl = coverUrl;
-  if (prep.thumbnailBlob) {
-    const thumbPath = `media/albums/${album.id}/cover_thumb_${Date.now()}.jpg`;
-    coverThumbUrl = await uploadBlobWithProgress(thumbPath, prep.thumbnailBlob, 'image/jpeg');
-  }
+  const token = requireDriveToken();
+  const folderId = await ensureAlbumFolder(token, album.id, album.title);
+  const prep = await prepareImageForDrive(file, true, 1600);
+  const uploaded = await uploadFileToDrive({
+    token,
+    folderId,
+    fileName: `cover_${Date.now()}_${sanitizeFilename(file.name)}`,
+    data: prep.optimizedBlob || file,
+    contentType: prep.optimizedContentType || file.type,
+    isVideo: false,
+    onProgress,
+  });
 
   const path = `albums/${album.id}`;
   try {
     await updateDoc(doc(db, 'albums', album.id), {
-      coverUrl,
-      coverThumbUrl,
-      coverStoragePath,
+      coverUrl: uploaded.viewUrl,
+      coverThumbUrl: uploaded.thumbUrl,
+      coverStoragePath: uploaded.storagePath,
       updatedAt: serverTimestamp(),
     });
-    if (album.coverStoragePath && album.coverStoragePath.includes('/cover_')) {
-      await safeDeleteStoragePath(album.coverStoragePath);
-    }
-    return { coverUrl, coverThumbUrl, coverStoragePath };
+    return {
+      coverUrl: uploaded.viewUrl,
+      coverThumbUrl: uploaded.thumbUrl,
+      coverStoragePath: uploaded.storagePath,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -606,18 +637,20 @@ export async function setAlbumCoverFromMedia(album: Album, media: MediaItem): Pr
 }
 
 export async function deleteAlbumAndMedia(album: Album, albumMedia: MediaItem[]): Promise<void> {
-  // Delete all media files in Storage first
+  const token = getCachedDriveAccessToken();
+  if (albumMedia.length > 0 && albumMedia.some((m) => extractDriveFileId(m.storagePath)) && !token) {
+    throw new DriveAuthError('Please connect Google Drive before deleting Drive-hosted album files.');
+  }
+
+  // Delete Drive files in parallel batches
   await Promise.all(
     albumMedia.map(async (m) => {
-      await safeDeleteStoragePath(m.storagePath);
+      await safeDeleteDriveAsset(token, m.storagePath);
       if (m.thumbStoragePath) {
-        await safeDeleteStoragePath(m.thumbStoragePath);
+        await safeDeleteDriveAsset(token, m.thumbStoragePath);
       }
     })
   );
-  if (album.coverStoragePath && album.coverStoragePath.includes('/cover_')) {
-    await safeDeleteStoragePath(album.coverStoragePath);
-  }
 
   const batch = writeBatch(db);
   for (const m of albumMedia) {
@@ -633,7 +666,7 @@ export async function deleteAlbumAndMedia(album: Album, albumMedia: MediaItem[])
 }
 
 // =========================================================================
-// Admin Mutations: Media Upload, Caption Edit, Move, Delete
+// Admin Mutations: Media Upload to Google Drive (5 TB), Edit, Move, Delete
 // =========================================================================
 
 export interface UploadMediaInput {
@@ -643,14 +676,40 @@ export interface UploadMediaInput {
   caption: string;
   takenDate: string;
   visibility: Visibility;
+  optimizeImages?: boolean;
+  deferAlbumUpdate?: boolean;
   onProgress?: (pct: number, stage: 'preparing' | 'uploading' | 'saving') => void;
+}
+
+export async function finalizeAlbumAfterUploads(
+  album: Album,
+  uploadedCount: number,
+  coverCandidate?: MediaItem | null
+): Promise<void> {
+  if (uploadedCount <= 0) return;
+  const albumUpdate: Record<string, unknown> = {
+    photoCount: increment(uploadedCount),
+    updatedAt: serverTimestamp(),
+  };
+  if (!album.coverUrl && coverCandidate && (coverCandidate.type === 'photo' || coverCandidate.thumbUrl)) {
+    albumUpdate.coverUrl = coverCandidate.type === 'video' ? coverCandidate.thumbUrl : coverCandidate.url;
+    albumUpdate.coverThumbUrl = coverCandidate.thumbUrl || coverCandidate.url;
+    albumUpdate.coverStoragePath =
+      coverCandidate.type === 'video' ? coverCandidate.thumbStoragePath : coverCandidate.storagePath;
+  }
+  try {
+    await updateDoc(doc(db, 'albums', album.id), albumUpdate);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `albums/${album.id}`);
+  }
 }
 
 export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaItem> {
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error('You must be signed in as admin.');
+  const token = requireDriveToken();
 
-  const { file, album, onProgress } = input;
+  const { file, album, onProgress, optimizeImages = false, deferAlbumUpdate = false } = input;
   const isVideo = file.type.startsWith('video/');
   const isImage = file.type.startsWith('image/');
   if (!isVideo && !isImage) {
@@ -660,45 +719,63 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
     throw new Error(`${file.name} exceeds the 250 MB upload limit.`);
   }
 
-  onProgress?.(5, 'preparing');
+  onProgress?.(4, 'preparing');
 
   const mediaId = generateId('mem');
-  const safeName = sanitizeFilename(file.name);
-  const storagePath = `media/albums/${album.id}/original/${mediaId}_${safeName}`;
-
   let width = 0;
   let height = 0;
-  let thumbnailBlob: Blob | null = null;
+  let videoThumbBlob: Blob | null = null;
+  let uploadData: Blob | File = file;
+  let uploadContentType = file.type;
+  let uploadName = sanitizeFilename(file.name);
 
   if (isImage) {
-    const prep = await prepareImageThumbnail(file, 800);
+    const prep = await prepareImageForDrive(file, optimizeImages, 2560);
     width = prep.width;
     height = prep.height;
-    thumbnailBlob = prep.thumbnailBlob;
+    if (prep.optimizedBlob && prep.optimizedContentType) {
+      uploadData = prep.optimizedBlob;
+      uploadContentType = prep.optimizedContentType;
+      uploadName = uploadName.replace(/\.[^.]+$/, '') + '.jpg';
+    }
   } else {
-    const prep = await prepareVideoThumbnail(file, 800);
+    const prep = await prepareVideoThumbnail(file, 640);
     width = prep.width;
     height = prep.height;
-    thumbnailBlob = prep.thumbnailBlob;
+    videoThumbBlob = prep.thumbnailBlob;
   }
 
-  // Upload untouched original file for full-screen viewer & download
-  const originalUrl = await uploadBlobWithProgress(storagePath, file, file.type, (pct) => {
-    const mapped = thumbnailBlob ? Math.round(10 + pct * 0.65) : Math.round(10 + pct * 0.8);
-    onProgress?.(mapped, 'uploading');
+  const folderId = await ensureAlbumFolder(token, album.id, album.title);
+
+  // Photos only need ONE upload — Google Drive CDN serves instant =w800 thumbnails automatically!
+  // Videos upload the video + captured poster frame concurrently.
+  const mainUploadPromise = uploadFileToDrive({
+    token,
+    folderId,
+    fileName: uploadName,
+    data: uploadData,
+    contentType: uploadContentType,
+    isVideo,
+    onProgress: (pct) => onProgress?.(Math.round(8 + pct * 0.84), 'uploading'),
   });
 
-  // Upload lightweight thumbnail for lazy gallery grids
-  let thumbUrl = '';
-  let thumbStoragePath = '';
-  if (thumbnailBlob) {
-    thumbStoragePath = `media/albums/${album.id}/thumb/${mediaId}.jpg`;
-    thumbUrl = await uploadBlobWithProgress(thumbStoragePath, thumbnailBlob, 'image/jpeg', (pct) => {
-      onProgress?.(Math.round(75 + pct * 0.15), 'uploading');
-    });
-  }
+  const thumbUploadPromise = videoThumbBlob
+    ? uploadFileToDrive({
+        token,
+        folderId,
+        fileName: `${mediaId}_poster.jpg`,
+        data: videoThumbBlob,
+        contentType: 'image/jpeg',
+        isVideo: false,
+      })
+    : Promise.resolve(null);
 
-  onProgress?.(92, 'saving');
+  const [mainResult, thumbResult] = await Promise.all([mainUploadPromise, thumbUploadPromise]);
+
+  onProgress?.(94, 'saving');
+
+  const thumbUrl = isVideo ? thumbResult?.thumbUrl || '' : mainResult.thumbUrl;
+  const thumbStoragePath = isVideo ? thumbResult?.storagePath || '' : '';
 
   const payload = {
     albumId: album.id,
@@ -708,12 +785,12 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
     title: clampText(input.title, FIELD_LIMITS.mediaTitle),
     caption: clampText(input.caption, FIELD_LIMITS.mediaCaption),
     takenDate: clampText(input.takenDate, FIELD_LIMITS.takenDate),
-    url: originalUrl,
+    url: mainResult.viewUrl,
     thumbUrl,
-    storagePath,
+    storagePath: mainResult.storagePath,
     thumbStoragePath,
-    contentType: file.type.slice(0, 80),
-    sizeBytes: Math.max(1, Math.round(file.size)),
+    contentType: uploadContentType.slice(0, 80),
+    sizeBytes: Math.max(1, Math.round(uploadData.size)),
     width: Math.max(0, Math.round(width)),
     height: Math.max(0, Math.round(height)),
     visibility: input.visibility,
@@ -725,26 +802,20 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
   try {
     await setDoc(doc(db, 'media', mediaId), payload);
 
-    // Increment album photo count; auto-set album cover if album has none yet and this is a photo
-    const albumUpdate: Record<string, unknown> = {
-      photoCount: increment(1),
-      updatedAt: serverTimestamp(),
-    };
-    if (!album.coverUrl && (!isVideo || thumbUrl)) {
-      albumUpdate.coverUrl = isVideo ? thumbUrl : originalUrl;
-      albumUpdate.coverThumbUrl = thumbUrl || originalUrl;
-      albumUpdate.coverStoragePath = isVideo ? thumbStoragePath : storagePath;
-    }
-    await updateDoc(doc(db, 'albums', album.id), albumUpdate);
-
-    onProgress?.(100, 'saving');
     const now = new Date();
-    return {
+    const created: MediaItem = {
       id: mediaId,
       ...payload,
       createdAt: now,
       updatedAt: now,
     };
+
+    if (!deferAlbumUpdate) {
+      await finalizeAlbumAfterUploads(album, 1, created);
+    }
+
+    onProgress?.(100, 'saving');
+    return created;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `media/${mediaId}`);
   }
@@ -768,7 +839,11 @@ export async function updateMediaDetails(
   }
 }
 
-export async function moveMediaToAlbum(media: MediaItem, targetAlbum: Album, currentAlbumCount: number): Promise<void> {
+export async function moveMediaToAlbum(
+  media: MediaItem,
+  targetAlbum: Album,
+  currentAlbumCount: number
+): Promise<void> {
   if (media.albumId === targetAlbum.id) return;
   const path = `media/${media.id}`;
   try {
@@ -800,6 +875,11 @@ export async function moveMediaToAlbum(media: MediaItem, targetAlbum: Album, cur
 }
 
 export async function deleteMediaItem(media: MediaItem, currentAlbumCount: number): Promise<void> {
+  const token = getCachedDriveAccessToken();
+  if (extractDriveFileId(media.storagePath) && !token) {
+    throw new DriveAuthError('Please connect Google Drive before deleting Drive files.');
+  }
+
   const path = `media/${media.id}`;
   try {
     await deleteDoc(doc(db, 'media', media.id));
@@ -809,11 +889,12 @@ export async function deleteMediaItem(media: MediaItem, currentAlbumCount: numbe
         updatedAt: serverTimestamp(),
       });
     }
-    await safeDeleteStoragePath(media.storagePath);
+    await safeDeleteDriveAsset(token, media.storagePath);
     if (media.thumbStoragePath) {
-      await safeDeleteStoragePath(media.thumbStoragePath);
+      await safeDeleteDriveAsset(token, media.thumbStoragePath);
     }
   } catch (error) {
+    if (error instanceof DriveAuthError) throw error;
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
@@ -822,7 +903,11 @@ export async function deleteMediaItem(media: MediaItem, currentAlbumCount: numbe
 // Admin Management (Bootstrapped owner only)
 // =========================================================================
 
-export async function addCoAdmin(input: { uid: string; email: string; displayName: string }): Promise<void> {
+export async function addCoAdmin(input: {
+  uid: string;
+  email: string;
+  displayName: string;
+}): Promise<void> {
   const cleanUid = clampText(input.uid, 128);
   const path = `admins/${cleanUid}`;
   try {

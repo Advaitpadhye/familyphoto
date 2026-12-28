@@ -1,10 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut,
-  type User,
-} from 'firebase/auth';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   ArrowLeft,
   Check,
@@ -21,11 +16,15 @@ import {
 } from 'lucide-react';
 import { SafeImage } from '../components/SafeImage';
 import { ShareActions } from '../components/ShareActions';
+import { DriveAuthError } from '../lib/driveStorage';
 import {
   auth,
   BOOTSTRAPPED_ADMIN_EMAIL,
+  clearCachedDriveAccessToken,
+  getCachedDriveAccessToken,
   getReadableErrorMessage,
-  googleProvider,
+  signInWithGoogleAndDrive,
+  signOutAdmin,
 } from '../lib/firebase';
 import {
   addCoAdmin,
@@ -37,6 +36,7 @@ import {
   fetchAdmins,
   fetchAllAlbumsAdmin,
   fetchAllMediaAdmin,
+  finalizeAlbumAfterUploads,
   formatBytes,
   formatMemoryDate,
   moveMediaToAlbum,
@@ -83,6 +83,45 @@ interface QueueItem {
   error?: string;
 }
 
+function GoogleSignInButton({
+  label,
+  onClick,
+  disabled,
+}: {
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      className="w-full inline-flex items-center justify-center gap-3 px-5 py-2.5 text-sm font-medium text-[#1f1f1f] bg-white hover:bg-[#f8f7f5] border border-[#d6cdc0] rounded-lg shadow-xs transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
+    >
+      <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+        <path
+          fill="#4285F4"
+          d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+        />
+        <path
+          fill="#34A853"
+          d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+        />
+        <path
+          fill="#FBBC05"
+          d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84z"
+        />
+        <path
+          fill="#EA4335"
+          d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+        />
+      </svg>
+      <span>{label}</span>
+    </button>
+  );
+}
+
 export function AdminPanel({
   settings,
   onSettingsUpdated,
@@ -96,6 +135,8 @@ export function AdminPanel({
   const [authError, setAuthError] = useState('');
 
   const [tab, setTab] = useState<AdminTab>('upload');
+  const [driveConnected, setDriveConnected] = useState<boolean>(() => Boolean(getCachedDriveAccessToken()));
+  const [connectingDrive, setConnectingDrive] = useState(false);
   const [albums, setAlbums] = useState<Album[]>([]);
   const [media, setMedia] = useState<MediaItem[]>([]);
   const [admins, setAdmins] = useState<AdminUser[]>([]);
@@ -126,6 +167,7 @@ export function AdminPanel({
         setCheckingAuth(false);
       } else {
         setIsAuthorized(false);
+        setDriveConnected(false);
       }
       setAuthReady(true);
     });
@@ -166,15 +208,45 @@ export function AdminPanel({
 
   const handleSignIn = async () => {
     setAuthError('');
+    setConnectingDrive(true);
     try {
-      await signInWithPopup(auth, googleProvider);
+      const res = await signInWithGoogleAndDrive();
+      setDriveConnected(Boolean(res.accessToken));
+      if (!res.accessToken) {
+        showNotice('error', 'Signed in, but Google Drive permission was not granted. Click "Connect Google Drive" to upload.');
+      }
     } catch (err) {
       setAuthError(getReadableErrorMessage(err));
+    } finally {
+      setConnectingDrive(false);
     }
   };
 
+  const handleReconnectDrive = async () => {
+    setConnectingDrive(true);
+    try {
+      const res = await signInWithGoogleAndDrive();
+      if (res.accessToken) {
+        setDriveConnected(true);
+        showNotice('success', 'Google Drive connected. Ready to upload to your 5 TB Drive.');
+      } else {
+        showNotice('error', 'Please allow Google Drive access so uploads can save to your Drive.');
+      }
+    } catch (err) {
+      showNotice('error', getReadableErrorMessage(err));
+    } finally {
+      setConnectingDrive(false);
+    }
+  };
+
+  const handleDriveAuthFailure = useCallback(() => {
+    clearCachedDriveAccessToken();
+    setDriveConnected(false);
+  }, []);
+
   const handleSignOut = async () => {
-    await signOut(auth);
+    setDriveConnected(false);
+    await signOutAdmin();
   };
 
   const isBootstrappedOwner = Boolean(
@@ -211,13 +283,11 @@ export function AdminPanel({
             </div>
           )}
 
-          <button
-            type="button"
+          <GoogleSignInButton
+            label={connectingDrive ? 'Connecting...' : 'Sign in with Google'}
             onClick={handleSignIn}
-            className="w-full py-3 px-5 text-sm font-medium text-[#faf8f4] bg-[#5e4b3a] hover:bg-[#493a2c] rounded-lg transition-colors cursor-pointer"
-          >
-            Continue with Google
-          </button>
+            disabled={connectingDrive}
+          />
 
           <button
             type="button"
@@ -379,6 +449,26 @@ export function AdminPanel({
           </div>
         )}
 
+        {!driveConnected && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 px-5 py-4 rounded-2xl border border-[#dfd1bc] bg-[#f7f0e4]">
+            <div className="space-y-0.5">
+              <p className="text-sm font-medium text-[#26221e]">
+                Connect your Google Drive to upload or delete files
+              </p>
+              <p className="text-xs text-[#655d54]">
+                Photos and videos are saved directly in your &ldquo;Our Family Memories&rdquo; folder inside your Google Drive. Access stays in memory only and resets when you refresh.
+              </p>
+            </div>
+            <div className="shrink-0 sm:w-56">
+              <GoogleSignInButton
+                label={connectingDrive ? 'Connecting...' : 'Connect Google Drive'}
+                onClick={handleReconnectDrive}
+                disabled={connectingDrive}
+              />
+            </div>
+          </div>
+        )}
+
         {loadingData ? (
           <div className="py-16 text-center text-sm text-[#655d54]">
             Loading albums and memories...
@@ -388,6 +478,8 @@ export function AdminPanel({
             {tab === 'upload' && (
               <UploadSection
                 albums={albums}
+                driveConnected={driveConnected}
+                onDriveAuthFailure={handleDriveAuthFailure}
                 onGoCreateAlbum={() => setTab('albums')}
                 onUploaded={refreshAll}
                 showNotice={showNotice}
@@ -399,6 +491,7 @@ export function AdminPanel({
                 albums={albums}
                 media={media}
                 familyName={settings.familyName}
+                onDriveAuthFailure={handleDriveAuthFailure}
                 onChanged={refreshAll}
                 showNotice={showNotice}
               />
@@ -408,6 +501,7 @@ export function AdminPanel({
               <MediaSection
                 albums={albums}
                 media={media}
+                onDriveAuthFailure={handleDriveAuthFailure}
                 onChanged={refreshAll}
                 showNotice={showNotice}
               />
@@ -418,6 +512,7 @@ export function AdminPanel({
                 settings={settings}
                 admins={admins}
                 isBootstrappedOwner={isBootstrappedOwner}
+                onDriveAuthFailure={handleDriveAuthFailure}
                 onSettingsUpdated={onSettingsUpdated}
                 onAdminsChanged={loadAdminData}
                 showNotice={showNotice}
@@ -436,11 +531,15 @@ export function AdminPanel({
 
 function UploadSection({
   albums,
+  driveConnected,
+  onDriveAuthFailure,
   onGoCreateAlbum,
   onUploaded,
   showNotice,
 }: {
   albums: Album[];
+  driveConnected: boolean;
+  onDriveAuthFailure: () => void;
   onGoCreateAlbum: () => void;
   onUploaded: () => Promise<void>;
   showNotice: (type: 'success' | 'error', text: string) => void;
@@ -448,10 +547,12 @@ function UploadSection({
   const [selectedAlbumId, setSelectedAlbumId] = useState<string>(albums[0]?.id ?? '');
   const [visibility, setVisibility] = useState<Visibility>('public');
   const [defaultDate, setDefaultDate] = useState('');
+  const [optimizeImages, setOptimizeImages] = useState(true);
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [uploading, setUploading] = useState(false);
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cancelRef = useRef(false);
 
   useEffect(() => {
     if (!selectedAlbumId && albums.length > 0) {
@@ -511,57 +612,108 @@ function UploadSection({
     if (pending.length === 0) return;
 
     setUploading(true);
+    cancelRef.current = false;
+    const startTime = performance.now();
     let successCount = 0;
     let errorCount = 0;
-    let workingAlbum = { ...album };
+    let consecutiveConfigErrors = 0;
+    let abortedForConfig: string | null = null;
+    let coverCandidate: MediaItem | null = null;
 
-    for (const item of pending) {
-      setQueue((prev) =>
-        prev.map((q) => (q.id === item.id ? { ...q, status: 'preparing', progress: 2, error: undefined } : q))
-      );
-      try {
-        const created = await uploadMediaFile({
-          file: item.file,
-          album: workingAlbum,
-          title: item.title,
-          caption: item.caption,
-          takenDate: item.takenDate,
-          visibility,
-          onProgress: (pct, stage) => {
-            setQueue((prev) =>
-              prev.map((q) => (q.id === item.id ? { ...q, status: stage, progress: pct } : q))
-            );
-          },
-        });
-        if (!workingAlbum.coverUrl && created.type === 'photo') {
-          workingAlbum = {
-            ...workingAlbum,
-            coverUrl: created.url,
-            coverThumbUrl: created.thumbUrl || created.url,
-          };
-        }
-        setQueue((prev) =>
-          prev.map((q) => (q.id === item.id ? { ...q, status: 'done', progress: 100 } : q))
-        );
-        successCount += 1;
-      } catch (err) {
-        errorCount += 1;
+    // Upload up to 4 files in parallel (browser HTTP/2 multiplexes cleanly)
+    const CONCURRENCY = pending.some((p) => p.isVideo) ? 3 : 4;
+    let cursor = 0;
+
+    const uploadWorker = async () => {
+      while (cursor < pending.length && !cancelRef.current) {
+        const idx = cursor++;
+        const item = pending[idx];
         setQueue((prev) =>
           prev.map((q) =>
-            q.id === item.id
-              ? { ...q, status: 'error', error: getReadableErrorMessage(err) }
-              : q
+            q.id === item.id ? { ...q, status: 'preparing', progress: 2, error: undefined } : q
           )
         );
+        try {
+          const created = await uploadMediaFile({
+            file: item.file,
+            album,
+            title: item.title,
+            caption: item.caption,
+            takenDate: item.takenDate,
+            visibility,
+            optimizeImages,
+            deferAlbumUpdate: true,
+            onProgress: (pct, stage) => {
+              setQueue((prev) =>
+                prev.map((q) => (q.id === item.id ? { ...q, status: stage, progress: pct } : q))
+              );
+            },
+          });
+          consecutiveConfigErrors = 0;
+          if (!coverCandidate && (created.type === 'photo' || created.thumbUrl)) {
+            coverCandidate = created;
+          }
+          setQueue((prev) =>
+            prev.map((q) => (q.id === item.id ? { ...q, status: 'done', progress: 100 } : q))
+          );
+          successCount += 1;
+        } catch (err) {
+          errorCount += 1;
+          const msg = getReadableErrorMessage(err);
+          const isAuthError = err instanceof DriveAuthError;
+          if (isAuthError) {
+            onDriveAuthFailure();
+            abortedForConfig = msg;
+            cancelRef.current = true;
+          } else {
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            const isConfigError =
+              rawMsg.includes('storage quota') || rawMsg.includes('Google Drive error:');
+            if (isConfigError) {
+              consecutiveConfigErrors += 1;
+              if (consecutiveConfigErrors >= 3 && successCount === 0) {
+                abortedForConfig = msg;
+                cancelRef.current = true;
+              }
+            }
+          }
+          setQueue((prev) =>
+            prev.map((q) =>
+              q.id === item.id ? { ...q, status: 'error', error: msg } : q
+            )
+          );
+        }
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(CONCURRENCY, pending.length) }, () => uploadWorker())
+    );
+
+    if (successCount > 0) {
+      try {
+        await finalizeAlbumAfterUploads(album, successCount, coverCandidate);
+      } catch (err) {
+        showNotice('error', getReadableErrorMessage(err));
       }
     }
 
+    const elapsedSec = ((performance.now() - startTime) / 1000).toFixed(1);
+    const wasCanceled = cancelRef.current;
+    cancelRef.current = false;
     setUploading(false);
     await onUploaded();
-    if (successCount > 0 && errorCount === 0) {
+    if (abortedForConfig) {
+      showNotice('error', `Upload stopped automatically: ${abortedForConfig}`);
+    } else if (wasCanceled) {
+      showNotice(
+        'error',
+        `Upload stopped after ${successCount} uploaded and ${errorCount} failed.`
+      );
+    } else if (successCount > 0 && errorCount === 0) {
       showNotice(
         'success',
-        `Uploaded ${successCount} ${successCount === 1 ? 'memory' : 'memories'} to "${album.title}".`
+        `Uploaded ${successCount} ${successCount === 1 ? 'memory' : 'memories'} to "${album.title}" in ${elapsedSec}s.`
       );
     } else if (errorCount > 0) {
       showNotice(
@@ -592,7 +744,7 @@ function UploadSection({
 
   return (
     <div className="space-y-8">
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-5 bg-white border border-[#e4ddd2] rounded-2xl p-6">
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5 bg-white border border-[#e4ddd2] rounded-2xl p-6">
         <label className="space-y-1.5 text-sm">
           <span className="font-medium text-[#26221e]">Destination Album</span>
           <select
@@ -632,6 +784,19 @@ function UploadSection({
             <option value="hidden">Hidden (admin only)</option>
           </select>
         </label>
+
+        <label className="space-y-1.5 text-sm">
+          <span className="font-medium text-[#26221e]">Upload Speed & Quality</span>
+          <select
+            value={optimizeImages ? 'fast' : 'original'}
+            onChange={(e) => setOptimizeImages(e.target.value === 'fast')}
+            disabled={uploading}
+            className="w-full px-3 py-2.5 text-sm bg-[#faf8f4] border border-[#e4ddd2] rounded-lg text-[#26221e]"
+          >
+            <option value="fast">Fast High Quality (2560px JPEG)</option>
+            <option value="original">Original File (uncompressed)</option>
+          </select>
+        </label>
       </div>
 
       {/* Dropzone */}
@@ -669,7 +834,9 @@ function UploadSection({
           Drop photos or videos here
         </p>
         <p className="text-sm text-[#655d54] mt-1">
-          Or click to browse. Originals are preserved in full quality while lightweight thumbnails load in the gallery.
+          {driveConnected
+            ? 'Files upload straight into your Google Drive "Our Family Memories" folder and appear instantly for your family.'
+            : 'Select your files now, then click "Connect Google Drive" above to start uploading.'}
         </p>
       </div>
 
@@ -678,19 +845,36 @@ function UploadSection({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="font-serif-display text-2xl text-[#26221e] tabular-nums">
               Upload Queue ({queue.length})
+              <span className="ml-2 text-sm font-sans text-[#655d54]">
+                {queue.filter((q) => q.status === 'done').length} done
+                {queue.some((q) => q.status === 'error')
+                  ? ` · ${queue.filter((q) => q.status === 'error').length} failed`
+                  : ''}
+              </span>
             </h2>
             <div className="flex items-center gap-2.5">
-              <button
-                type="button"
-                disabled={uploading}
-                onClick={() => {
-                  queue.forEach((q) => URL.revokeObjectURL(q.previewUrl));
-                  setQueue([]);
-                }}
-                className="px-4 py-2 text-xs font-medium text-[#655d54] hover:text-[#26221e] bg-[#f2ede5] rounded-lg cursor-pointer disabled:opacity-50"
-              >
-                Clear Queue
-              </button>
+              {uploading ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    cancelRef.current = true;
+                  }}
+                  className="px-4 py-2 text-xs font-medium text-[#7a2e22] bg-[#f8ece9] hover:bg-[#f2dbd5] rounded-lg cursor-pointer"
+                >
+                  Stop Uploads
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    queue.forEach((q) => URL.revokeObjectURL(q.previewUrl));
+                    setQueue([]);
+                  }}
+                  className="px-4 py-2 text-xs font-medium text-[#655d54] hover:text-[#26221e] bg-[#f2ede5] rounded-lg cursor-pointer"
+                >
+                  Clear Queue
+                </button>
+              )}
               <button
                 type="button"
                 disabled={uploading || queue.every((q) => q.status === 'done')}
@@ -702,6 +886,21 @@ function UploadSection({
               </button>
             </div>
           </div>
+
+          {uploading && (
+            <div className="h-2 w-full rounded-full bg-[#efe9df] overflow-hidden">
+              <div
+                className="h-full bg-[#5e4b3a] transition-all duration-300"
+                style={{
+                  width: `${Math.round(
+                    ((queue.filter((q) => q.status === 'done' || q.status === 'error').length) /
+                      Math.max(1, queue.length)) *
+                      100
+                  )}%`,
+                }}
+              />
+            </div>
+          )}
 
           <div className="space-y-3">
             {queue.map((item) => (
@@ -808,12 +1007,14 @@ function AlbumsSection({
   albums,
   media,
   familyName,
+  onDriveAuthFailure,
   onChanged,
   showNotice,
 }: {
   albums: Album[];
   media: MediaItem[];
   familyName: string;
+  onDriveAuthFailure: () => void;
   onChanged: () => Promise<void>;
   showNotice: (type: 'success' | 'error', text: string) => void;
 }) {
@@ -852,6 +1053,7 @@ function AlbumsSection({
       await onChanged();
       showNotice('success', `Album "${title.trim()}" created.`);
     } catch (err) {
+      if (err instanceof DriveAuthError) onDriveAuthFailure();
       showNotice('error', getReadableErrorMessage(err));
     } finally {
       setSubmitting(false);
@@ -882,6 +1084,7 @@ function AlbumsSection({
       await onChanged();
       showNotice('success', `Cover updated for "${album.title}".`);
     } catch (err) {
+      if (err instanceof DriveAuthError) onDriveAuthFailure();
       showNotice('error', getReadableErrorMessage(err));
     }
   };
@@ -894,6 +1097,7 @@ function AlbumsSection({
       await onChanged();
       showNotice('success', `Deleted "${album.title}".`);
     } catch (err) {
+      if (err instanceof DriveAuthError) onDriveAuthFailure();
       showNotice('error', getReadableErrorMessage(err));
     }
   };
@@ -1079,7 +1283,7 @@ function AlbumsSection({
                           onClick={() => handleDelete(album)}
                           className="text-[#7a2e22] font-semibold cursor-pointer"
                         >
-                          Confirm Delete
+                          Delete from Drive &amp; Gallery
                         </button>
                         <button
                           type="button"
@@ -1222,11 +1426,13 @@ function AlbumsSection({
 function MediaSection({
   albums,
   media,
+  onDriveAuthFailure,
   onChanged,
   showNotice,
 }: {
   albums: Album[];
   media: MediaItem[];
+  onDriveAuthFailure: () => void;
   onChanged: () => Promise<void>;
   showNotice: (type: 'success' | 'error', text: string) => void;
 }) {
@@ -1289,6 +1495,7 @@ function MediaSection({
       await onChanged();
       showNotice('success', 'Memory deleted.');
     } catch (err) {
+      if (err instanceof DriveAuthError) onDriveAuthFailure();
       showNotice('error', getReadableErrorMessage(err));
     }
   };
@@ -1386,14 +1593,14 @@ function MediaSection({
                         onClick={() => handleDelete(item)}
                         className="text-[#7a2e22] font-semibold cursor-pointer"
                       >
-                        Yes
+                        Delete from Drive
                       </button>
                       <button
                         type="button"
                         onClick={() => setConfirmDeleteId(null)}
                         className="text-[#655d54] cursor-pointer"
                       >
-                        No
+                        Cancel
                       </button>
                     </span>
                   ) : (
@@ -1516,6 +1723,7 @@ function SiteSettingsSection({
   settings,
   admins,
   isBootstrappedOwner,
+  onDriveAuthFailure,
   onSettingsUpdated,
   onAdminsChanged,
   showNotice,
@@ -1523,6 +1731,7 @@ function SiteSettingsSection({
   settings: SiteSettings;
   admins: AdminUser[];
   isBootstrappedOwner: boolean;
+  onDriveAuthFailure: () => void;
   onSettingsUpdated: (next: SiteSettings) => void;
   onAdminsChanged: () => Promise<void>;
   showNotice: (type: 'success' | 'error', text: string) => void;
@@ -1571,6 +1780,7 @@ function SiteSettingsSection({
       onSettingsUpdated(next);
       showNotice('success', 'Hero cover photo updated.');
     } catch (err) {
+      if (err instanceof DriveAuthError) onDriveAuthFailure();
       showNotice('error', getReadableErrorMessage(err));
     } finally {
       setUploadingCover(false);
@@ -1587,6 +1797,7 @@ function SiteSettingsSection({
       onSettingsUpdated(next);
       showNotice('success', 'Reverted to default hero cover.');
     } catch (err) {
+      if (err instanceof DriveAuthError) onDriveAuthFailure();
       showNotice('error', getReadableErrorMessage(err));
     }
   };

@@ -7,6 +7,11 @@ import {
   Play,
   X,
 } from 'lucide-react';
+import {
+  extractDriveFileId,
+  getDriveDownloadUrl,
+  isDrivePreviewUrl,
+} from '../lib/driveStorage';
 import { formatMemoryDate } from '../lib/galleryService';
 import type { MediaItem } from '../types/gallery';
 
@@ -146,6 +151,18 @@ export function PhotoViewer({
   const handleDownload = async () => {
     setDownloading(true);
     try {
+      const driveId = extractDriveFileId(item.storagePath);
+      if (driveId) {
+        const a = document.createElement('a');
+        a.href = getDriveDownloadUrl(driveId);
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        return;
+      }
+
       const res = await fetch(item.url);
       const blob = await res.blob();
       const objectUrl = URL.createObjectURL(blob);
@@ -161,7 +178,6 @@ export function PhotoViewer({
       document.body.removeChild(a);
       URL.revokeObjectURL(objectUrl);
     } catch {
-      // Fallback: direct link anchor
       const a = document.createElement('a');
       a.href = item.url;
       a.target = '_blank';
@@ -270,21 +286,34 @@ export function PhotoViewer({
 
         <div className="relative max-w-full max-h-full flex items-center justify-center">
           {item.type === 'video' ? (
-            <video
-              key={item.id}
-              src={item.url}
-              poster={item.thumbUrl || undefined}
-              preload="auto"
-              controls
-              autoPlay
-              playsInline
-              onEnded={() => {
-                if (slideshowPlaying && hasMultiple) {
-                  goNext();
-                }
-              }}
-              className="max-h-[calc(100vh-14rem)] max-w-full rounded-lg shadow-2xl bg-black"
-            />
+            isDrivePreviewUrl(item.url) ? (
+              <div className="w-[min(92vw,1080px)] aspect-video max-h-[calc(100vh-14rem)] rounded-xl overflow-hidden shadow-2xl bg-black">
+                <iframe
+                  key={item.id}
+                  src={item.url}
+                  title={item.title || item.albumTitle || 'Family video'}
+                  allow="autoplay; fullscreen"
+                  allowFullScreen
+                  className="w-full h-full border-0"
+                />
+              </div>
+            ) : (
+              <video
+                key={item.id}
+                src={item.url}
+                poster={item.thumbUrl || undefined}
+                preload="auto"
+                controls
+                autoPlay
+                playsInline
+                onEnded={() => {
+                  if (slideshowPlaying && hasMultiple) {
+                    goNext();
+                  }
+                }}
+                className="max-h-[calc(100vh-14rem)] max-w-full rounded-lg shadow-2xl bg-black"
+              />
+            )
           ) : (
             <div className="relative flex items-center justify-center">
               {/* Immediate blurred thumbnail preview while full original loads */}

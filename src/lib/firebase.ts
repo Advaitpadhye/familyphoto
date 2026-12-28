@@ -1,20 +1,74 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
-import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { clearDriveFolderCache } from './driveStorage';
 
 const app = initializeApp(firebaseConfig);
 
 // CRITICAL: Explicitly pass firestoreDatabaseId from firebase-applet-config.json
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
-export const storage = getStorage(app);
+
+// Minimum least-privilege scope: access only files/folders created by this app
+export const DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.file'] as const;
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+for (const scope of DRIVE_SCOPES) {
+  googleProvider.addScope(scope);
+}
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'advaitpadhye9@gmail.com';
+
+// STRICT IN-MEMORY token cache (never stored in localStorage or sessionStorage)
+let cachedDriveAccessToken: string | null = null;
+let isSigningIn = false;
+
+onAuthStateChanged(auth, (user: User | null) => {
+  if (!user && !isSigningIn) {
+    cachedDriveAccessToken = null;
+    clearDriveFolderCache();
+  }
+});
+
+export function getCachedDriveAccessToken(): string | null {
+  return cachedDriveAccessToken;
+}
+
+export function clearCachedDriveAccessToken(): void {
+  cachedDriveAccessToken = null;
+}
+
+export async function signInWithGoogleAndDrive(): Promise<{
+  user: User;
+  accessToken: string | null;
+}> {
+  isSigningIn = true;
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (credential?.accessToken) {
+      cachedDriveAccessToken = credential.accessToken;
+    }
+    return { user: result.user, accessToken: cachedDriveAccessToken };
+  } finally {
+    isSigningIn = false;
+  }
+}
+
+export async function signOutAdmin(): Promise<void> {
+  cachedDriveAccessToken = null;
+  clearDriveFolderCache();
+  await signOut(auth);
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -89,14 +143,11 @@ export function getReadableErrorMessage(error: unknown): string {
   } catch {
     // Plain error string
   }
-  if (raw.includes('storage/unauthorized')) {
-    return 'Storage upload was denied. Please deploy storage.rules in your Firebase Console and ensure you are signed in as the authorized administrator.';
+  if (raw.includes('auth/popup-closed-by-user')) {
+    return 'Sign-in popup was closed before completing.';
   }
-  if (raw.includes('storage/canceled')) {
-    return 'Upload was canceled.';
-  }
-  if (raw.includes('storage/quota-exceeded')) {
-    return 'Firebase Storage quota has been exceeded.';
+  if (raw.includes('auth/unauthorized-domain')) {
+    return 'This domain is not yet allowlisted in Firebase Authentication → Settings → Authorized domains.';
   }
   return raw;
 }
