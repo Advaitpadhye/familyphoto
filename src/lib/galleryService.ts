@@ -186,20 +186,76 @@ async function prepareImageThumbnail(file: File, maxDimension = 800): Promise<Im
   });
 }
 
-async function readVideoDimensions(file: File): Promise<{ width: number; height: number }> {
-  if (!file.type.startsWith('video/')) return { width: 0, height: 0 };
+async function prepareVideoThumbnail(file: File, maxDimension = 800): Promise<ImagePrepResult> {
+  if (!file.type.startsWith('video/')) {
+    return { width: 0, height: 0, thumbnailBlob: null };
+  }
   return new Promise((resolve) => {
     const objectUrl = URL.createObjectURL(file);
     const video = document.createElement('video');
-    video.preload = 'metadata';
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+
+    let settled = false;
+    const finish = (result: ImagePrepResult) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      video.removeAttribute('src');
+      video.load();
+      URL.revokeObjectURL(objectUrl);
+      resolve(result);
+    };
+
+    // Never stall upload if a browser cannot decode a specific video codec
+    const timeoutId = window.setTimeout(() => {
+      finish({ width: video.videoWidth || 0, height: video.videoHeight || 0, thumbnailBlob: null });
+    }, 6000);
+
+    const captureFrame = () => {
+      const width = video.videoWidth || 0;
+      const height = video.videoHeight || 0;
+      if (width === 0 || height === 0) {
+        finish({ width, height, thumbnailBlob: null });
+        return;
+      }
+      const scale = Math.min(1, maxDimension / Math.max(width, height));
+      const targetW = Math.max(1, Math.round(width * scale));
+      const targetH = Math.max(1, Math.round(height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        finish({ width, height, thumbnailBlob: null });
+        return;
+      }
+      try {
+        ctx.drawImage(video, 0, 0, targetW, targetH);
+        canvas.toBlob(
+          (blob) => finish({ width, height, thumbnailBlob: blob }),
+          'image/jpeg',
+          0.82
+        );
+      } catch {
+        finish({ width, height, thumbnailBlob: null });
+      }
+    };
+
     video.onloadedmetadata = () => {
-      URL.revokeObjectURL(objectUrl);
-      resolve({ width: video.videoWidth || 0, height: video.videoHeight || 0 });
+      const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+      // Seek slightly past frame 0 so fade-ins don't produce a black poster
+      const targetTime = duration > 0.2 ? Math.min(0.6, duration * 0.15) : 0;
+      if (targetTime > 0) {
+        video.currentTime = targetTime;
+      } else {
+        captureFrame();
+      }
     };
-    video.onerror = () => {
-      URL.revokeObjectURL(objectUrl);
-      resolve({ width: 0, height: 0 });
-    };
+
+    video.onseeked = captureFrame;
+    video.onerror = () => finish({ width: 0, height: 0, thumbnailBlob: null });
     video.src = objectUrl;
   });
 }
@@ -530,11 +586,18 @@ export async function updateAlbumCoverFile(
 
 export async function setAlbumCoverFromMedia(album: Album, media: MediaItem): Promise<void> {
   const path = `albums/${album.id}`;
+  const isVideo = media.type === 'video';
+  if (isVideo && !media.thumbUrl) {
+    throw new Error('This video does not have a preview frame yet. Please upload a custom cover image instead.');
+  }
+  const coverUrl = isVideo ? media.thumbUrl : media.url;
+  const coverThumbUrl = media.thumbUrl || coverUrl;
+  const coverStoragePath = isVideo ? media.thumbStoragePath : media.storagePath;
   try {
     await updateDoc(doc(db, 'albums', album.id), {
-      coverUrl: media.url,
-      coverThumbUrl: media.thumbUrl || media.url,
-      coverStoragePath: media.storagePath,
+      coverUrl,
+      coverThumbUrl,
+      coverStoragePath,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -613,9 +676,10 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
     height = prep.height;
     thumbnailBlob = prep.thumbnailBlob;
   } else {
-    const dims = await readVideoDimensions(file);
-    width = dims.width;
-    height = dims.height;
+    const prep = await prepareVideoThumbnail(file, 800);
+    width = prep.width;
+    height = prep.height;
+    thumbnailBlob = prep.thumbnailBlob;
   }
 
   // Upload untouched original file for full-screen viewer & download
@@ -666,10 +730,10 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
       photoCount: increment(1),
       updatedAt: serverTimestamp(),
     };
-    if (!album.coverUrl && !isVideo) {
-      albumUpdate.coverUrl = originalUrl;
+    if (!album.coverUrl && (!isVideo || thumbUrl)) {
+      albumUpdate.coverUrl = isVideo ? thumbUrl : originalUrl;
       albumUpdate.coverThumbUrl = thumbUrl || originalUrl;
-      albumUpdate.coverStoragePath = storagePath;
+      albumUpdate.coverStoragePath = isVideo ? thumbStoragePath : storagePath;
     }
     await updateDoc(doc(db, 'albums', album.id), albumUpdate);
 

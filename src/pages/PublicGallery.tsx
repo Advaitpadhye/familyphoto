@@ -516,15 +516,24 @@ export function PublicGallery({
               >
                 {item.type === 'video' ? (
                   <>
-                    <video
-                      src={item.url}
-                      preload="metadata"
-                      muted
-                      playsInline
-                      className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
-                    />
+                    {item.thumbUrl ? (
+                      <SafeImage
+                        src={item.thumbUrl}
+                        alt={item.title || item.caption || item.albumTitle}
+                        fallbackLabel={item.albumTitle}
+                        className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+                      />
+                    ) : (
+                      <video
+                        src={`${item.url}#t=0.5`}
+                        preload="metadata"
+                        muted
+                        playsInline
+                        className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+                      />
+                    )}
                     <div className="absolute inset-0 flex items-center justify-center bg-black/20">
-                      <span className="inline-flex items-center justify-center w-10 h-10 rounded-full bg-white/90 text-[#26221e]">
+                      <span className="inline-flex items-center justify-center w-10 h-10 rounded-full bg-white/90 text-[#26221e] shadow-sm">
                         <Play className="w-4 h-4 fill-current ml-0.5" aria-hidden="true" />
                       </span>
                     </div>

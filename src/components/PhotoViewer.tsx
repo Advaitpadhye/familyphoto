@@ -102,11 +102,16 @@ export function PhotoViewer({
   const dateText = formatMemoryDate(item);
 
   const handleTouchStart = (e: React.TouchEvent) => {
+    if ((e.target as HTMLElement)?.tagName === 'VIDEO') {
+      touchStartX.current = null;
+      return;
+    }
     touchStartX.current = e.touches[0]?.clientX ?? null;
     touchEndX.current = null;
   };
 
   const handleTouchMove = (e: React.TouchEvent) => {
+    if (touchStartX.current === null) return;
     touchEndX.current = e.touches[0]?.clientX ?? null;
   };
 
@@ -122,6 +127,22 @@ export function PhotoViewer({
     touchEndX.current = null;
   };
 
+  const getFileExtension = (contentType: string, fallbackType: 'photo' | 'video'): string => {
+    const map: Record<string, string> = {
+      'video/mp4': 'mp4',
+      'video/quicktime': 'mov',
+      'video/webm': 'webm',
+      'video/x-m4v': 'm4v',
+      'video/ogg': 'ogv',
+      'image/jpeg': 'jpg',
+      'image/png': 'png',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'image/heic': 'heic',
+    };
+    return map[contentType.toLowerCase()] ?? (fallbackType === 'video' ? 'mp4' : 'jpg');
+  };
+
   const handleDownload = async () => {
     setDownloading(true);
     try {
@@ -130,7 +151,7 @@ export function PhotoViewer({
       const objectUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = objectUrl;
-      const ext = item.type === 'video' ? 'mp4' : 'jpg';
+      const ext = getFileExtension(item.contentType, item.type);
       const safeName = (item.title || item.albumTitle || 'family-memory')
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-');
@@ -252,9 +273,16 @@ export function PhotoViewer({
             <video
               key={item.id}
               src={item.url}
+              poster={item.thumbUrl || undefined}
+              preload="auto"
               controls
               autoPlay
               playsInline
+              onEnded={() => {
+                if (slideshowPlaying && hasMultiple) {
+                  goNext();
+                }
+              }}
               className="max-h-[calc(100vh-14rem)] max-w-full rounded-lg shadow-2xl bg-black"
             />
           ) : (

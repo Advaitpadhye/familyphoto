@@ -1327,7 +1327,15 @@ function MediaSection({
               <div className="relative aspect-[4/3] bg-[#efe9df]">
                 {item.type === 'video' ? (
                   <>
-                    <video src={item.url} muted preload="metadata" className="w-full h-full object-cover" />
+                    {item.thumbUrl ? (
+                      <SafeImage
+                        src={item.thumbUrl}
+                        alt={item.title || item.albumTitle}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <video src={`${item.url}#t=0.5`} muted preload="metadata" playsInline className="w-full h-full object-cover" />
+                    )}
                     <div className="absolute inset-0 flex items-center justify-center bg-black/25">
                       <Play className="w-6 h-6 text-white fill-current" />
                     </div>
@@ -1362,7 +1370,7 @@ function MediaSection({
                   >
                     <Edit3 className="w-3.5 h-3.5" /> Edit
                   </button>
-                  {item.type === 'photo' && (
+                  {(item.type === 'photo' || Boolean(item.thumbUrl)) && (
                     <button
                       type="button"
                       onClick={() => handleSetCover(item)}

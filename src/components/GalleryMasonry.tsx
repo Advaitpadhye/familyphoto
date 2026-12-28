@@ -190,15 +190,24 @@ function MediaTile({ item, dateText, aspectRatio, showAlbumName, onClick }: Medi
     >
       {item.type === 'video' ? (
         <>
-          <video
-            src={item.url}
-            preload="metadata"
-            muted
-            playsInline
-            className="w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-105"
-          />
+          {item.thumbUrl ? (
+            <SafeImage
+              src={item.thumbUrl}
+              alt={label}
+              fallbackLabel={item.title || item.albumTitle}
+              className="w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-105"
+            />
+          ) : (
+            <video
+              src={`${item.url}#t=0.5`}
+              preload="metadata"
+              muted
+              playsInline
+              className="w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-105"
+            />
+          )}
           <div className="absolute inset-0 flex items-center justify-center bg-black/20 group-hover:bg-black/30 transition-colors">
-            <span className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-white/90 text-[#26221e] shadow-md">
+            <span className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-white/90 text-[#26221e] shadow-md transition-transform duration-200 group-hover:scale-105">
               <Play className="w-5 h-5 fill-current ml-0.5" aria-hidden="true" />
             </span>
           </div>
@@ -221,8 +230,10 @@ function MediaTile({ item, dateText, aspectRatio, showAlbumName, onClick }: Medi
         )}
         <p className="text-xs text-white/80 mt-1 flex items-center gap-1.5 flex-wrap tabular-nums">
           {showAlbumName && <span>{item.albumTitle}</span>}
-          {showAlbumName && dateText && <span aria-hidden="true">·</span>}
+          {showAlbumName && (dateText || item.type === 'video') && <span aria-hidden="true">·</span>}
           {dateText && <span>{dateText}</span>}
+          {dateText && item.type === 'video' && <span aria-hidden="true">·</span>}
+          {item.type === 'video' && <span>Video</span>}
         </p>
       </div>
     </button>
