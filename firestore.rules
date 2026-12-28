@@ -1,0 +1,317 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidHttpsUrl(val, maxLen) {
+      return val is string && val.size() >= 8 && val.size() <= maxLen && val.matches('^https://.+$');
+    }
+
+    function isValidOptionalHttpsUrl(val, maxLen) {
+      return val is string && val.size() <= maxLen && val.matches('^(|https://.+)$');
+    }
+
+    function isValidCategory(cat) {
+      return cat is string && cat in [
+        'Family Events',
+        'Weddings',
+        'Birthdays',
+        'Festivals',
+        'Family Trips',
+        'Childhood Memories',
+        'Special Moments',
+        'Other Memories'
+      ];
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'advaitpadhye9@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // Validation Blueprint: SiteSettings
+    function isValidSiteSettings(data) {
+      return data.keys().hasAll([
+          'familyName',
+          'heroHeading',
+          'heroSubtitle',
+          'welcomeMessage',
+          'aboutTitle',
+          'aboutStory',
+          'coverPhotoUrl',
+          'coverStoragePath',
+          'updatedAt',
+          'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'familyName',
+          'heroHeading',
+          'heroSubtitle',
+          'welcomeMessage',
+          'aboutTitle',
+          'aboutStory',
+          'coverPhotoUrl',
+          'coverStoragePath',
+          'updatedAt',
+          'updatedBy'
+        ])
+        && data.familyName is string && data.familyName.size() >= 1 && data.familyName.size() <= 80
+        && data.heroHeading is string && data.heroHeading.size() >= 1 && data.heroHeading.size() <= 120
+        && data.heroSubtitle is string && data.heroSubtitle.size() >= 1 && data.heroSubtitle.size() <= 240
+        && data.welcomeMessage is string && data.welcomeMessage.size() >= 1 && data.welcomeMessage.size() <= 600
+        && data.aboutTitle is string && data.aboutTitle.size() >= 1 && data.aboutTitle.size() <= 120
+        && data.aboutStory is string && data.aboutStory.size() >= 1 && data.aboutStory.size() <= 4000
+        && isValidOptionalHttpsUrl(data.coverPhotoUrl, 1200)
+        && data.coverStoragePath is string && data.coverStoragePath.size() <= 500
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && isValidId(data.updatedBy);
+    }
+
+    // Validation Blueprint: AdminUser
+    function isValidAdminUser(data, adminUid) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt'])
+        && data.uid is string && data.uid == adminUid && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.createdAt == request.time;
+    }
+
+    // Validation Blueprint: Album
+    function isValidAlbum(data) {
+      return data.keys().hasAll([
+          'title',
+          'description',
+          'category',
+          'coverUrl',
+          'coverThumbUrl',
+          'coverStoragePath',
+          'photoCount',
+          'featured',
+          'visibility',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'title',
+          'description',
+          'category',
+          'coverUrl',
+          'coverThumbUrl',
+          'coverStoragePath',
+          'photoCount',
+          'featured',
+          'visibility',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.description is string && data.description.size() <= 600
+        && isValidCategory(data.category)
+        && isValidOptionalHttpsUrl(data.coverUrl, 1200)
+        && isValidOptionalHttpsUrl(data.coverThumbUrl, 1200)
+        && data.coverStoragePath is string && data.coverStoragePath.size() <= 500
+        && data.photoCount is int && data.photoCount >= 0 && data.photoCount <= 100000
+        && data.featured is bool
+        && data.visibility is string && data.visibility in ['public', 'hidden']
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    // Validation Blueprint: MediaItem
+    function isValidMediaItem(data) {
+      return data.keys().hasAll([
+          'albumId',
+          'albumTitle',
+          'category',
+          'type',
+          'title',
+          'caption',
+          'takenDate',
+          'url',
+          'thumbUrl',
+          'storagePath',
+          'thumbStoragePath',
+          'contentType',
+          'sizeBytes',
+          'width',
+          'height',
+          'visibility',
+          'uploadedBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'albumId',
+          'albumTitle',
+          'category',
+          'type',
+          'title',
+          'caption',
+          'takenDate',
+          'url',
+          'thumbUrl',
+          'storagePath',
+          'thumbStoragePath',
+          'contentType',
+          'sizeBytes',
+          'width',
+          'height',
+          'visibility',
+          'uploadedBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.albumId)
+        && data.albumTitle is string && data.albumTitle.size() >= 1 && data.albumTitle.size() <= 100
+        && isValidCategory(data.category)
+        && data.type is string && data.type in ['photo', 'video']
+        && data.title is string && data.title.size() <= 120
+        && data.caption is string && data.caption.size() <= 800
+        && data.takenDate is string && data.takenDate.size() <= 40
+        && isValidHttpsUrl(data.url, 1200)
+        && isValidOptionalHttpsUrl(data.thumbUrl, 1200)
+        && data.storagePath is string && data.storagePath.size() >= 1 && data.storagePath.size() <= 500
+        && data.thumbStoragePath is string && data.thumbStoragePath.size() <= 500
+        && data.contentType is string && data.contentType.size() >= 1 && data.contentType.size() <= 80
+        && data.sizeBytes is int && data.sizeBytes > 0 && data.sizeBytes <= 524288000
+        && data.width is int && data.width >= 0 && data.width <= 20000
+        && data.height is int && data.height >= 0 && data.height <= 20000
+        && data.visibility is string && data.visibility in ['public', 'hidden']
+        && data.uploadedBy is string && isValidId(data.uploadedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    // Site settings: public read for family visitors, admin-only write
+    match /settings/site {
+      allow get: if true;
+      allow create: if isAdmin() && isValidSiteSettings(incoming());
+      allow update: if isAdmin()
+        && isValidSiteSettings(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'familyName',
+          'heroHeading',
+          'heroSubtitle',
+          'welcomeMessage',
+          'aboutTitle',
+          'aboutStory',
+          'coverPhotoUrl',
+          'coverStoragePath',
+          'updatedAt',
+          'updatedBy'
+        ]);
+      allow delete: if false;
+    }
+
+    // Admin directory: PII strictly isolated from public visitors
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (
+        (isVerified() && request.auth.uid == adminUid) || isAdmin()
+      );
+      allow list: if isAdmin();
+      allow create: if isValidId(adminUid)
+        && isValidAdminUser(incoming(), adminUid)
+        && isBootstrappedAdmin();
+      allow update: if false;
+      allow delete: if isValidId(adminUid)
+        && isBootstrappedAdmin()
+        && adminUid != request.auth.uid;
+    }
+
+    // Family albums: public read-only for visibility == 'public', full CRUD for admin
+    match /albums/{albumId} {
+      allow get: if isValidId(albumId) && (existing().visibility == 'public' || isAdmin());
+      allow list: if existing().visibility == 'public' || isAdmin();
+      allow create: if isVerified()
+        && isValidId(albumId)
+        && isValidAlbum(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && isAdmin();
+      allow update: if isVerified()
+        && isValidId(albumId)
+        && isValidAlbum(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && isAdmin()
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'description', 'category', 'featured', 'visibility', 'updatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'coverUrl', 'coverThumbUrl', 'coverStoragePath', 'updatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'photoCount', 'updatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'description', 'category', 'coverUrl', 'coverThumbUrl',
+            'coverStoragePath', 'photoCount', 'featured', 'visibility', 'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(albumId) && isAdmin();
+    }
+
+    // Family photos & videos: public read-only for visibility == 'public', full CRUD for admin
+    match /media/{mediaId} {
+      allow get: if isValidId(mediaId) && (existing().visibility == 'public' || isAdmin());
+      allow list: if existing().visibility == 'public' || isAdmin();
+      allow create: if isVerified()
+        && isValidId(mediaId)
+        && isValidMediaItem(incoming())
+        && incoming().uploadedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && isAdmin()
+        && exists(/databases/$(database)/documents/albums/$(incoming().albumId));
+      allow update: if isVerified()
+        && isValidId(mediaId)
+        && isValidMediaItem(incoming())
+        && incoming().uploadedBy == existing().uploadedBy
+        && incoming().createdAt == existing().createdAt
+        && isAdmin()
+        && (
+          (incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'caption', 'takenDate', 'visibility', 'updatedAt'
+          ]))
+          || (incoming().diff(existing()).affectedKeys().hasOnly([
+            'albumId', 'albumTitle', 'category', 'title', 'caption', 'takenDate', 'visibility', 'updatedAt'
+          ]) && exists(/databases/$(database)/documents/albums/$(incoming().albumId)))
+        );
+      allow delete: if isValidId(mediaId) && isAdmin();
+    }
+  }
+}

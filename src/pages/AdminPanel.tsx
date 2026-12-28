@@ -1,0 +1,1817 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import {
+  ArrowLeft,
+  Check,
+  Edit3,
+  FolderPlus,
+  Image as ImageIcon,
+  LogOut,
+  Play,
+  Settings,
+  Star,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { SafeImage } from '../components/SafeImage';
+import { ShareActions } from '../components/ShareActions';
+import {
+  auth,
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  getReadableErrorMessage,
+  googleProvider,
+} from '../lib/firebase';
+import {
+  addCoAdmin,
+  checkIsAuthorizedAdmin,
+  createAlbum,
+  deleteAlbumAndMedia,
+  deleteHeroCoverStorage,
+  deleteMediaItem,
+  fetchAdmins,
+  fetchAllAlbumsAdmin,
+  fetchAllMediaAdmin,
+  formatBytes,
+  formatMemoryDate,
+  moveMediaToAlbum,
+  removeCoAdmin,
+  saveSiteSettings,
+  setAlbumCoverFromMedia,
+  updateAlbum,
+  updateAlbumCoverFile,
+  updateMediaDetails,
+  uploadHeroCoverPhoto,
+  uploadMediaFile,
+} from '../lib/galleryService';
+import {
+  ALBUM_CATEGORIES,
+  DEFAULT_HERO_COVER,
+  FIELD_LIMITS,
+  type AdminUser,
+  type Album,
+  type AlbumCategory,
+  type MediaItem,
+  type SiteSettings,
+  type Visibility,
+} from '../types/gallery';
+
+interface AdminPanelProps {
+  settings: SiteSettings;
+  onSettingsUpdated: (next: SiteSettings) => void;
+  onPublicDataChanged: () => void;
+  onBackToGallery: () => void;
+}
+
+type AdminTab = 'upload' | 'albums' | 'media' | 'settings';
+
+interface QueueItem {
+  id: string;
+  file: File;
+  previewUrl: string;
+  isVideo: boolean;
+  title: string;
+  caption: string;
+  takenDate: string;
+  status: 'queued' | 'preparing' | 'uploading' | 'saving' | 'done' | 'error';
+  progress: number;
+  error?: string;
+}
+
+export function AdminPanel({
+  settings,
+  onSettingsUpdated,
+  onPublicDataChanged,
+  onBackToGallery,
+}: AdminPanelProps) {
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [isAuthorized, setIsAuthorized] = useState(false);
+  const [checkingAuth, setCheckingAuth] = useState(false);
+  const [authError, setAuthError] = useState('');
+
+  const [tab, setTab] = useState<AdminTab>('upload');
+  const [albums, setAlbums] = useState<Album[]>([]);
+  const [media, setMedia] = useState<MediaItem[]>([]);
+  const [admins, setAdmins] = useState<AdminUser[]>([]);
+  const [loadingData, setLoadingData] = useState(false);
+  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const showNotice = useCallback((type: 'success' | 'error', text: string) => {
+    setNotice({ type, text });
+    if (type === 'success') {
+      window.setTimeout(() => {
+        setNotice((prev) => (prev?.text === text ? null : prev));
+      }, 4000);
+    }
+  }, []);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+      setAuthError('');
+      if (nextUser) {
+        setCheckingAuth(true);
+        const ok = await checkIsAuthorizedAdmin(
+          nextUser.uid,
+          nextUser.email,
+          nextUser.emailVerified
+        );
+        setIsAuthorized(ok);
+        setCheckingAuth(false);
+      } else {
+        setIsAuthorized(false);
+      }
+      setAuthReady(true);
+    });
+    return unsub;
+  }, []);
+
+  const loadAdminData = useCallback(async () => {
+    setLoadingData(true);
+    try {
+      const [allAlbums, allMedia] = await Promise.all([
+        fetchAllAlbumsAdmin(),
+        fetchAllMediaAdmin(),
+      ]);
+      setAlbums(allAlbums);
+      setMedia(allMedia);
+      if (
+        auth.currentUser?.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() &&
+        auth.currentUser.emailVerified
+      ) {
+        try {
+          setAdmins(await fetchAdmins());
+        } catch {
+          // Optional co-admin list
+        }
+      }
+    } catch (err) {
+      showNotice('error', getReadableErrorMessage(err));
+    } finally {
+      setLoadingData(false);
+    }
+  }, [showNotice]);
+
+  useEffect(() => {
+    if (authReady && isAuthorized) {
+      loadAdminData();
+    }
+  }, [authReady, isAuthorized, loadAdminData]);
+
+  const handleSignIn = async () => {
+    setAuthError('');
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      setAuthError(getReadableErrorMessage(err));
+    }
+  };
+
+  const handleSignOut = async () => {
+    await signOut(auth);
+  };
+
+  const isBootstrappedOwner = Boolean(
+    user?.emailVerified &&
+      user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()
+  );
+
+  // Loading auth state
+  if (!authReady || checkingAuth) {
+    return (
+      <div className="min-h-screen bg-[#faf8f4] flex items-center justify-center px-6">
+        <p className="text-sm text-[#655d54]">Checking access...</p>
+      </div>
+    );
+  }
+
+  // Not signed in — show quiet Google Auth gate
+  if (!user) {
+    return (
+      <div className="min-h-screen bg-[#faf8f4] flex items-center justify-center px-6 py-16">
+        <div className="w-full max-w-md bg-white border border-[#e4ddd2] rounded-2xl p-8 sm:p-10 space-y-6">
+          <div className="space-y-2 text-center">
+            <h1 className="font-serif-display text-3xl font-medium text-[#26221e]">
+              Admin Sign In
+            </h1>
+            <p className="text-sm text-[#655d54] leading-relaxed">
+              Sign in with the authorized Google account to manage albums, upload photos and videos, and update gallery details.
+            </p>
+          </div>
+
+          {authError && (
+            <div className="p-3.5 text-sm text-[#7a2e22] bg-[#f8ece9] border border-[#e8cbc5] rounded-lg">
+              {authError}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={handleSignIn}
+            className="w-full py-3 px-5 text-sm font-medium text-[#faf8f4] bg-[#5e4b3a] hover:bg-[#493a2c] rounded-lg transition-colors cursor-pointer"
+          >
+            Continue with Google
+          </button>
+
+          <button
+            type="button"
+            onClick={onBackToGallery}
+            className="w-full inline-flex items-center justify-center gap-1.5 text-sm text-[#655d54] hover:text-[#26221e] transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span>Return to Gallery</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Signed in, but NOT an authorized admin
+  if (!isAuthorized) {
+    return (
+      <div className="min-h-screen bg-[#faf8f4] flex items-center justify-center px-6 py-16">
+        <div className="w-full max-w-md bg-white border border-[#e4ddd2] rounded-2xl p-8 sm:p-10 space-y-5 text-center">
+          <h1 className="font-serif-display text-3xl font-medium text-[#26221e]">
+            Access Restricted
+          </h1>
+          <p className="text-sm text-[#655d54] leading-relaxed">
+            The account <span className="font-medium text-[#26221e]">{user.email}</span> is not authorized to manage this family gallery.
+          </p>
+          <div className="flex flex-col gap-2.5 pt-2">
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="w-full py-2.5 px-5 text-sm font-medium text-[#faf8f4] bg-[#5e4b3a] hover:bg-[#493a2c] rounded-lg transition-colors cursor-pointer"
+            >
+              Sign Out & Switch Account
+            </button>
+            <button
+              type="button"
+              onClick={onBackToGallery}
+              className="w-full py-2.5 px-5 text-sm font-medium text-[#26221e] bg-[#f2ede5] hover:bg-[#e7dfd3] rounded-lg transition-colors cursor-pointer"
+            >
+              Return to Gallery
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const refreshAll = async () => {
+    await loadAdminData();
+    onPublicDataChanged();
+  };
+
+  return (
+    <div className="min-h-screen bg-[#faf8f4] text-[#26221e]">
+      {/* Admin Top Bar */}
+      <header className="sticky top-0 z-30 bg-[#faf8f4]/95 backdrop-blur-md border-b border-[#e4ddd2]">
+        <div className="max-w-[1280px] mx-auto px-5 sm:px-8 h-16 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-4 min-w-0">
+            <button
+              type="button"
+              onClick={onBackToGallery}
+              className="inline-flex items-center gap-1.5 text-sm text-[#655d54] hover:text-[#26221e] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Gallery</span>
+            </button>
+            <span className="text-[#d6cdc0]" aria-hidden="true">/</span>
+            <h1 className="font-serif-display text-2xl font-medium truncate">
+              Gallery Manager
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-4 shrink-0">
+            <span className="hidden sm:inline text-xs text-[#655d54] truncate max-w-[200px]">
+              {user.email}
+            </span>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#26221e] bg-[#f2ede5] hover:bg-[#e7dfd3] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-[1280px] mx-auto px-5 sm:px-8 py-8 space-y-8">
+        {/* Quiet summary bar */}
+        <div className="flex flex-wrap items-center justify-between gap-4 pb-6 border-b border-[#e4ddd2]">
+          <div className="flex items-center gap-6 text-sm text-[#655d54] tabular-nums">
+            <span>
+              <strong className="font-semibold text-[#26221e]">{albums.length}</strong>{' '}
+              {albums.length === 1 ? 'album' : 'albums'}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              <strong className="font-semibold text-[#26221e]">{media.length}</strong>{' '}
+              {media.length === 1 ? 'memory' : 'memories'}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              <strong className="font-semibold text-[#26221e]">
+                {media.filter((m) => m.visibility === 'hidden').length}
+              </strong>{' '}
+              hidden
+            </span>
+          </div>
+
+          <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#f2ede5] overflow-x-auto max-w-full" role="tablist">
+            {(
+              [
+                { id: 'upload', label: 'Upload', icon: Upload },
+                { id: 'albums', label: 'Albums', icon: FolderPlus },
+                { id: 'media', label: 'Photos & Videos', icon: ImageIcon },
+                { id: 'settings', label: 'Site & Sharing', icon: Settings },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setTab(item.id)}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    active
+                      ? 'bg-white text-[#26221e] shadow-xs'
+                      : 'text-[#655d54] hover:text-[#26221e]'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {notice && (
+          <div
+            className={`flex items-start justify-between gap-3 px-4 py-3 text-sm rounded-lg border ${
+              notice.type === 'success'
+                ? 'bg-[#f1f4ee] border-[#cfdac7] text-[#2d4425]'
+                : 'bg-[#f8ece9] border-[#e8cbc5] text-[#7a2e22]'
+            }`}
+          >
+            <span>{notice.text}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              aria-label="Dismiss notification"
+              className="shrink-0 opacity-70 hover:opacity-100 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {loadingData ? (
+          <div className="py-16 text-center text-sm text-[#655d54]">
+            Loading albums and memories...
+          </div>
+        ) : (
+          <>
+            {tab === 'upload' && (
+              <UploadSection
+                albums={albums}
+                onGoCreateAlbum={() => setTab('albums')}
+                onUploaded={refreshAll}
+                showNotice={showNotice}
+              />
+            )}
+
+            {tab === 'albums' && (
+              <AlbumsSection
+                albums={albums}
+                media={media}
+                familyName={settings.familyName}
+                onChanged={refreshAll}
+                showNotice={showNotice}
+              />
+            )}
+
+            {tab === 'media' && (
+              <MediaSection
+                albums={albums}
+                media={media}
+                onChanged={refreshAll}
+                showNotice={showNotice}
+              />
+            )}
+
+            {tab === 'settings' && (
+              <SiteSettingsSection
+                settings={settings}
+                admins={admins}
+                isBootstrappedOwner={isBootstrappedOwner}
+                onSettingsUpdated={onSettingsUpdated}
+                onAdminsChanged={loadAdminData}
+                showNotice={showNotice}
+              />
+            )}
+          </>
+        )}
+      </main>
+    </div>
+  );
+}
+
+// =========================================================================
+// 1. Multi-Photo & Video Uploader
+// =========================================================================
+
+function UploadSection({
+  albums,
+  onGoCreateAlbum,
+  onUploaded,
+  showNotice,
+}: {
+  albums: Album[];
+  onGoCreateAlbum: () => void;
+  onUploaded: () => Promise<void>;
+  showNotice: (type: 'success' | 'error', text: string) => void;
+}) {
+  const [selectedAlbumId, setSelectedAlbumId] = useState<string>(albums[0]?.id ?? '');
+  const [visibility, setVisibility] = useState<Visibility>('public');
+  const [defaultDate, setDefaultDate] = useState('');
+  const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!selectedAlbumId && albums.length > 0) {
+      setSelectedAlbumId(albums[0].id);
+    }
+  }, [albums, selectedAlbumId]);
+
+  const addFiles = (files: FileList | File[]) => {
+    const arr = Array.from(files).filter(
+      (f) => f.type.startsWith('image/') || f.type.startsWith('video/')
+    );
+    if (arr.length === 0) {
+      showNotice('error', 'Please select image or video files.');
+      return;
+    }
+
+    const nextItems: QueueItem[] = arr.map((file) => {
+      const baseName = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim();
+      return {
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        previewUrl: URL.createObjectURL(file),
+        isVideo: file.type.startsWith('video/'),
+        title: baseName.slice(0, FIELD_LIMITS.mediaTitle),
+        caption: '',
+        takenDate: defaultDate,
+        status: 'queued',
+        progress: 0,
+      };
+    });
+    setQueue((prev) => [...prev, ...nextItems]);
+  };
+
+  const removeQueueItem = (id: string) => {
+    setQueue((prev) => {
+      const found = prev.find((q) => q.id === id);
+      if (found) URL.revokeObjectURL(found.previewUrl);
+      return prev.filter((q) => q.id !== id);
+    });
+  };
+
+  const updateQueueField = (
+    id: string,
+    field: 'title' | 'caption' | 'takenDate',
+    value: string
+  ) => {
+    setQueue((prev) => prev.map((q) => (q.id === id ? { ...q, [field]: value } : q)));
+  };
+
+  const handleUploadAll = async () => {
+    const album = albums.find((a) => a.id === selectedAlbumId);
+    if (!album) {
+      showNotice('error', 'Please select an album before uploading.');
+      return;
+    }
+    const pending = queue.filter((q) => q.status === 'queued' || q.status === 'error');
+    if (pending.length === 0) return;
+
+    setUploading(true);
+    let successCount = 0;
+    let errorCount = 0;
+    let workingAlbum = { ...album };
+
+    for (const item of pending) {
+      setQueue((prev) =>
+        prev.map((q) => (q.id === item.id ? { ...q, status: 'preparing', progress: 2, error: undefined } : q))
+      );
+      try {
+        const created = await uploadMediaFile({
+          file: item.file,
+          album: workingAlbum,
+          title: item.title,
+          caption: item.caption,
+          takenDate: item.takenDate,
+          visibility,
+          onProgress: (pct, stage) => {
+            setQueue((prev) =>
+              prev.map((q) => (q.id === item.id ? { ...q, status: stage, progress: pct } : q))
+            );
+          },
+        });
+        if (!workingAlbum.coverUrl && created.type === 'photo') {
+          workingAlbum = {
+            ...workingAlbum,
+            coverUrl: created.url,
+            coverThumbUrl: created.thumbUrl || created.url,
+          };
+        }
+        setQueue((prev) =>
+          prev.map((q) => (q.id === item.id ? { ...q, status: 'done', progress: 100 } : q))
+        );
+        successCount += 1;
+      } catch (err) {
+        errorCount += 1;
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.id === item.id
+              ? { ...q, status: 'error', error: getReadableErrorMessage(err) }
+              : q
+          )
+        );
+      }
+    }
+
+    setUploading(false);
+    await onUploaded();
+    if (successCount > 0 && errorCount === 0) {
+      showNotice(
+        'success',
+        `Uploaded ${successCount} ${successCount === 1 ? 'memory' : 'memories'} to "${album.title}".`
+      );
+    } else if (errorCount > 0) {
+      showNotice(
+        'error',
+        `Uploaded ${successCount} file(s), ${errorCount} failed. Check the item message below.`
+      );
+    }
+  };
+
+  if (albums.length === 0) {
+    return (
+      <div className="rounded-2xl border border-[#e4ddd2] bg-white p-12 text-center space-y-4">
+        <h2 className="font-serif-display text-3xl text-[#26221e]">Create your first album</h2>
+        <p className="text-sm text-[#655d54] max-w-md mx-auto">
+          Every photo and video belongs inside a family album so relatives can browse memories easily.
+        </p>
+        <button
+          type="button"
+          onClick={onGoCreateAlbum}
+          className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-[#faf8f4] bg-[#5e4b3a] hover:bg-[#493a2c] rounded-lg cursor-pointer"
+        >
+          <FolderPlus className="w-4 h-4" />
+          <span>Create Album</span>
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-8">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-5 bg-white border border-[#e4ddd2] rounded-2xl p-6">
+        <label className="space-y-1.5 text-sm">
+          <span className="font-medium text-[#26221e]">Destination Album</span>
+          <select
+            value={selectedAlbumId}
+            onChange={(e) => setSelectedAlbumId(e.target.value)}
+            disabled={uploading}
+            className="w-full px-3 py-2.5 text-sm bg-[#faf8f4] border border-[#e4ddd2] rounded-lg text-[#26221e]"
+          >
+            {albums.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.title} ({a.category})
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="space-y-1.5 text-sm">
+          <span className="font-medium text-[#26221e]">Default Date Taken (optional)</span>
+          <input
+            type="date"
+            value={defaultDate}
+            onChange={(e) => setDefaultDate(e.target.value)}
+            disabled={uploading}
+            className="w-full px-3 py-2.5 text-sm bg-[#faf8f4] border border-[#e4ddd2] rounded-lg text-[#26221e]"
+          />
+        </label>
+
+        <label className="space-y-1.5 text-sm">
+          <span className="font-medium text-[#26221e]">Visibility</span>
+          <select
+            value={visibility}
+            onChange={(e) => setVisibility(e.target.value as Visibility)}
+            disabled={uploading}
+            className="w-full px-3 py-2.5 text-sm bg-[#faf8f4] border border-[#e4ddd2] rounded-lg text-[#26221e]"
+          >
+            <option value="public">Public (visible to family)</option>
+            <option value="hidden">Hidden (admin only)</option>
+          </select>
+        </label>
+      </div>
+
+      {/* Dropzone */}
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragging(false);
+          if (e.dataTransfer.files) addFiles(e.dataTransfer.files);
+        }}
+        onClick={() => fileInputRef.current?.click()}
+        className={`rounded-2xl border-2 border-dashed p-12 text-center cursor-pointer transition-colors ${
+          dragging
+            ? 'border-[#5e4b3a] bg-[#f2ede5]'
+            : 'border-[#d6cdc0] bg-white hover:border-[#887f74]'
+        }`}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept="image/*,video/*"
+          onChange={(e) => {
+            if (e.target.files) addFiles(e.target.files);
+            e.target.value = '';
+          }}
+          className="hidden"
+        />
+        <Upload className="w-8 h-8 text-[#5e4b3a] mx-auto mb-3 stroke-[1.5]" />
+        <p className="font-serif-display text-2xl text-[#26221e]">
+          Drop photos or videos here
+        </p>
+        <p className="text-sm text-[#655d54] mt-1">
+          Or click to browse. Originals are preserved in full quality while lightweight thumbnails load in the gallery.
+        </p>
+      </div>
+
+      {queue.length > 0 && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="font-serif-display text-2xl text-[#26221e] tabular-nums">
+              Upload Queue ({queue.length})
+            </h2>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => {
+                  queue.forEach((q) => URL.revokeObjectURL(q.previewUrl));
+                  setQueue([]);
+                }}
+                className="px-4 py-2 text-xs font-medium text-[#655d54] hover:text-[#26221e] bg-[#f2ede5] rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                Clear Queue
+              </button>
+              <button
+                type="button"
+                disabled={uploading || queue.every((q) => q.status === 'done')}
+                onClick={handleUploadAll}
+                className="inline-flex items-center gap-2 px-5 py-2 text-sm font-medium text-[#faf8f4] bg-[#5e4b3a] hover:bg-[#493a2c] rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Upload className="w-4 h-4" />
+                <span>{uploading ? 'Uploading...' : 'Upload All'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            {queue.map((item) => (
+              <div
+                key={item.id}
+                className="flex flex-col sm:flex-row gap-4 p-4 bg-white border border-[#e4ddd2] rounded-2xl"
+              >
+                <div className="relative w-full sm:w-28 aspect-[4/3] sm:aspect-square rounded-xl overflow-hidden bg-[#efe9df] shrink-0">
+                  {item.isVideo ? (
+                    <>
+                      <video src={item.previewUrl} muted className="w-full h-full object-cover" />
+                      <div className="absolute inset-0 flex items-center justify-center bg-black/25">
+                        <Play className="w-5 h-5 text-white fill-current" />
+                      </div>
+                    </>
+                  ) : (
+                    <img src={item.previewUrl} alt={item.title} className="w-full h-full object-cover" />
+                  )}
+                </div>
+
+                <div className="flex-1 min-w-0 space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <input
+                      type="text"
+                      value={item.title}
+                      maxLength={FIELD_LIMITS.mediaTitle}
+                      onChange={(e) => updateQueueField(item.id, 'title', e.target.value)}
+                      placeholder="Title (optional)"
+                      disabled={item.status !== 'queued' && item.status !== 'error'}
+                      className="px-3 py-1.5 text-sm bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+                    />
+                    <input
+                      type="date"
+                      value={item.takenDate}
+                      onChange={(e) => updateQueueField(item.id, 'takenDate', e.target.value)}
+                      disabled={item.status !== 'queued' && item.status !== 'error'}
+                      className="px-3 py-1.5 text-sm bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    value={item.caption}
+                    maxLength={FIELD_LIMITS.mediaCaption}
+                    onChange={(e) => updateQueueField(item.id, 'caption', e.target.value)}
+                    placeholder="Add a caption or memory note (optional)"
+                    disabled={item.status !== 'queued' && item.status !== 'error'}
+                    className="w-full px-3 py-1.5 text-sm bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+                  />
+
+                  <div className="flex items-center justify-between gap-3 text-xs text-[#655d54] tabular-nums">
+                    <span>
+                      {formatBytes(item.file.size)}
+                      {' · '}
+                      {item.status === 'queued' && 'Ready'}
+                      {item.status === 'preparing' && 'Preparing thumbnail...'}
+                      {item.status === 'uploading' && `Uploading ${item.progress}%`}
+                      {item.status === 'saving' && 'Saving metadata...'}
+                      {item.status === 'done' && (
+                        <span className="inline-flex items-center gap-1 text-[#2d4425] font-medium">
+                          <Check className="w-3.5 h-3.5" /> Uploaded
+                        </span>
+                      )}
+                      {item.status === 'error' && (
+                        <span className="text-[#7a2e22] font-medium">{item.error || 'Failed'}</span>
+                      )}
+                    </span>
+                    {!uploading && item.status !== 'done' && (
+                      <button
+                        type="button"
+                        onClick={() => removeQueueItem(item.id)}
+                        className="text-[#887f74] hover:text-[#7a2e22] cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+
+                  {(item.status === 'preparing' ||
+                    item.status === 'uploading' ||
+                    item.status === 'saving' ||
+                    item.status === 'done') && (
+                    <div className="h-1.5 w-full rounded-full bg-[#efe9df] overflow-hidden">
+                      <div
+                        className="h-full bg-[#5e4b3a] transition-all duration-200"
+                        style={{ width: `${item.progress}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// =========================================================================
+// 2. Albums Manager
+// =========================================================================
+
+function AlbumsSection({
+  albums,
+  media,
+  familyName,
+  onChanged,
+  showNotice,
+}: {
+  albums: Album[];
+  media: MediaItem[];
+  familyName: string;
+  onChanged: () => Promise<void>;
+  showNotice: (type: 'success' | 'error', text: string) => void;
+}) {
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [category, setCategory] = useState<AlbumCategory>('Family Events');
+  const [featured, setFeatured] = useState(true);
+  const [visibility, setVisibility] = useState<Visibility>('public');
+  const [coverFile, setCoverFile] = useState<File | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const [editingAlbum, setEditingAlbum] = useState<Album | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim()) {
+      showNotice('error', 'Please enter an album title.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await createAlbum({
+        title,
+        description,
+        category,
+        featured,
+        visibility,
+        coverFile,
+      });
+      setTitle('');
+      setDescription('');
+      setCoverFile(null);
+      if (coverInputRef.current) coverInputRef.current.value = '';
+      await onChanged();
+      showNotice('success', `Album "${title.trim()}" created.`);
+    } catch (err) {
+      showNotice('error', getReadableErrorMessage(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSaveEdit = async () => {
+    if (!editingAlbum || !editingAlbum.title.trim()) return;
+    try {
+      await updateAlbum(editingAlbum.id, {
+        title: editingAlbum.title,
+        description: editingAlbum.description,
+        category: editingAlbum.category,
+        featured: editingAlbum.featured,
+        visibility: editingAlbum.visibility,
+      });
+      setEditingAlbum(null);
+      await onChanged();
+      showNotice('success', 'Album updated.');
+    } catch (err) {
+      showNotice('error', getReadableErrorMessage(err));
+    }
+  };
+
+  const handleReplaceCover = async (album: Album, file: File) => {
+    try {
+      await updateAlbumCoverFile(album, file);
+      await onChanged();
+      showNotice('success', `Cover updated for "${album.title}".`);
+    } catch (err) {
+      showNotice('error', getReadableErrorMessage(err));
+    }
+  };
+
+  const handleDelete = async (album: Album) => {
+    try {
+      const albumMedia = media.filter((m) => m.albumId === album.id);
+      await deleteAlbumAndMedia(album, albumMedia);
+      setConfirmDeleteId(null);
+      await onChanged();
+      showNotice('success', `Deleted "${album.title}".`);
+    } catch (err) {
+      showNotice('error', getReadableErrorMessage(err));
+    }
+  };
+
+  return (
+    <div className="space-y-10">
+      {/* Create Album Form */}
+      <form
+        onSubmit={handleCreate}
+        className="bg-white border border-[#e4ddd2] rounded-2xl p-6 sm:p-8 space-y-5"
+      >
+        <h2 className="font-serif-display text-2xl text-[#26221e]">Create New Album</h2>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+          <label className="space-y-1.5 text-sm">
+            <span className="font-medium text-[#26221e]">Album Title</span>
+            <input
+              type="text"
+              required
+              maxLength={FIELD_LIMITS.albumTitle}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="e.g., Summer in Goa 2026"
+              className="w-full px-3.5 py-2.5 text-sm bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+            />
+          </label>
+
+          <label className="space-y-1.5 text-sm">
+            <span className="font-medium text-[#26221e]">Category</span>
+            <select
+              value={category}
+              onChange={(e) => setCategory(e.target.value as AlbumCategory)}
+              className="w-full px-3.5 py-2.5 text-sm bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+            >
+              {ALBUM_CATEGORIES.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        <label className="block space-y-1.5 text-sm">
+          <span className="font-medium text-[#26221e]">Description (optional)</span>
+          <textarea
+            rows={2}
+            maxLength={FIELD_LIMITS.albumDescription}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="A short note about the occasion or memories inside..."
+            className="w-full px-3.5 py-2.5 text-sm bg-[#faf8f4] border border-[#e4ddd2] rounded-lg resize-none"
+          />
+        </label>
+
+        <div className="flex flex-wrap items-center gap-6 text-sm">
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={featured}
+              onChange={(e) => setFeatured(e.target.checked)}
+              className="accent-[#5e4b3a]"
+            />
+            <span>Feature on homepage</span>
+          </label>
+
+          <label className="inline-flex items-center gap-2">
+            <span className="text-[#655d54]">Visibility:</span>
+            <select
+              value={visibility}
+              onChange={(e) => setVisibility(e.target.value as Visibility)}
+              className="px-2.5 py-1.5 text-xs bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+            >
+              <option value="public">Public</option>
+              <option value="hidden">Hidden</option>
+            </select>
+          </label>
+
+          <label className="inline-flex items-center gap-2 text-[#5e4b3a] cursor-pointer hover:underline">
+            <span>{coverFile ? `Cover: ${coverFile.name}` : 'Optional cover image'}</span>
+            <input
+              ref={coverInputRef}
+              type="file"
+              accept="image/*"
+              onChange={(e) => setCoverFile(e.target.files?.[0] ?? null)}
+              className="hidden"
+            />
+          </label>
+        </div>
+
+        <div>
+          <button
+            type="submit"
+            disabled={submitting}
+            className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-[#faf8f4] bg-[#5e4b3a] hover:bg-[#493a2c] rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+          >
+            <FolderPlus className="w-4 h-4" />
+            <span>{submitting ? 'Creating...' : 'Create Album'}</span>
+          </button>
+        </div>
+      </form>
+
+      {/* Existing Albums List */}
+      <div className="space-y-4">
+        <h2 className="font-serif-display text-2xl text-[#26221e]">
+          Existing Albums ({albums.length})
+        </h2>
+
+        {albums.length === 0 ? (
+          <p className="text-sm text-[#655d54]">No albums yet. Create one above to start organizing photos.</p>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {albums.map((album) => (
+              <div
+                key={album.id}
+                className="flex flex-col sm:flex-row gap-4 p-4 bg-white border border-[#e4ddd2] rounded-2xl"
+              >
+                <div className="w-full sm:w-36 aspect-[4/3] rounded-xl overflow-hidden bg-[#efe9df] shrink-0">
+                  <SafeImage
+                    src={album.coverThumbUrl || album.coverUrl}
+                    alt={album.title}
+                    fallbackLabel={album.title}
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+
+                <div className="flex-1 min-w-0 flex flex-col justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 text-xs text-[#887f74] tabular-nums">
+                      <span>{album.category}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{album.photoCount} items</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{album.visibility === 'public' ? 'Public' : 'Hidden'}</span>
+                      {album.featured && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-0.5 text-[#5e4b3a]">
+                            <Star className="w-3 h-3 fill-current" /> Featured
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <h3 className="font-serif-display text-xl font-medium text-[#26221e] truncate">
+                      {album.title}
+                    </h3>
+                    {album.description && (
+                      <p className="text-xs text-[#655d54] line-clamp-2">{album.description}</p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setEditingAlbum({ ...album })}
+                      className="inline-flex items-center gap-1 text-[#26221e] hover:text-[#5e4b3a] cursor-pointer"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" /> Edit
+                    </button>
+                    <label className="inline-flex items-center gap-1 text-[#26221e] hover:text-[#5e4b3a] cursor-pointer">
+                      <ImageIcon className="w-3.5 h-3.5" /> Cover
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) handleReplaceCover(album, file);
+                          e.target.value = '';
+                        }}
+                        className="hidden"
+                      />
+                    </label>
+                    <ShareActions
+                      path={`/albums/${encodeURIComponent(album.id)}`}
+                      shareText={`Browse "${album.title}" on ${familyName}:`}
+                      variant="subtle"
+                      label="Share link"
+                    />
+                    {confirmDeleteId === album.id ? (
+                      <span className="inline-flex items-center gap-2 ml-auto">
+                        <button
+                          type="button"
+                          onClick={() => handleDelete(album)}
+                          className="text-[#7a2e22] font-semibold cursor-pointer"
+                        >
+                          Confirm Delete
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="text-[#655d54] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(album.id)}
+                        className="inline-flex items-center gap-1 text-[#887f74] hover:text-[#7a2e22] ml-auto cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Delete
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Edit Album Modal */}
+      {editingAlbum && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-white rounded-2xl p-6 space-y-5 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h3 className="font-serif-display text-2xl text-[#26221e]">Edit Album</h3>
+              <button
+                type="button"
+                onClick={() => setEditingAlbum(null)}
+                className="p-1 text-[#655d54] hover:text-[#26221e] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="space-y-4">
+              <label className="block space-y-1 text-sm">
+                <span className="font-medium">Title</span>
+                <input
+                  type="text"
+                  maxLength={FIELD_LIMITS.albumTitle}
+                  value={editingAlbum.title}
+                  onChange={(e) => setEditingAlbum({ ...editingAlbum, title: e.target.value })}
+                  className="w-full px-3 py-2 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+                />
+              </label>
+              <label className="block space-y-1 text-sm">
+                <span className="font-medium">Description</span>
+                <textarea
+                  rows={3}
+                  maxLength={FIELD_LIMITS.albumDescription}
+                  value={editingAlbum.description}
+                  onChange={(e) =>
+                    setEditingAlbum({ ...editingAlbum, description: e.target.value })
+                  }
+                  className="w-full px-3 py-2 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg resize-none"
+                />
+              </label>
+              <div className="grid grid-cols-2 gap-4 text-sm">
+                <label className="space-y-1">
+                  <span className="font-medium">Category</span>
+                  <select
+                    value={editingAlbum.category}
+                    onChange={(e) =>
+                      setEditingAlbum({
+                        ...editingAlbum,
+                        category: e.target.value as AlbumCategory,
+                      })
+                    }
+                    className="w-full px-3 py-2 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+                  >
+                    {ALBUM_CATEGORIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="font-medium">Visibility</span>
+                  <select
+                    value={editingAlbum.visibility}
+                    onChange={(e) =>
+                      setEditingAlbum({
+                        ...editingAlbum,
+                        visibility: e.target.value as Visibility,
+                      })
+                    }
+                    className="w-full px-3 py-2 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+                  >
+                    <option value="public">Public</option>
+                    <option value="hidden">Hidden</option>
+                  </select>
+                </label>
+              </div>
+              <label className="inline-flex items-center gap-2 text-sm cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editingAlbum.featured}
+                  onChange={(e) =>
+                    setEditingAlbum({ ...editingAlbum, featured: e.target.checked })
+                  }
+                  className="accent-[#5e4b3a]"
+                />
+                <span>Feature on homepage</span>
+              </label>
+            </div>
+            <div className="flex justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingAlbum(null)}
+                className="px-4 py-2 text-sm text-[#655d54] bg-[#f2ede5] rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveEdit}
+                className="px-5 py-2 text-sm font-medium text-[#faf8f4] bg-[#5e4b3a] hover:bg-[#493a2c] rounded-lg cursor-pointer"
+              >
+                Save Changes
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// =========================================================================
+// 3. Photos & Videos Organizer (Captions, Move, Set Cover, Delete)
+// =========================================================================
+
+function MediaSection({
+  albums,
+  media,
+  onChanged,
+  showNotice,
+}: {
+  albums: Album[];
+  media: MediaItem[];
+  onChanged: () => Promise<void>;
+  showNotice: (type: 'success' | 'error', text: string) => void;
+}) {
+  const [albumFilter, setAlbumFilter] = useState<string>('all');
+  const [editing, setEditing] = useState<MediaItem | null>(null);
+  const [targetAlbumId, setTargetAlbumId] = useState<string>('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const filtered = useMemo(
+    () => (albumFilter === 'all' ? media : media.filter((m) => m.albumId === albumFilter)),
+    [media, albumFilter]
+  );
+
+  const openEditor = (item: MediaItem) => {
+    setEditing({ ...item });
+    setTargetAlbumId(item.albumId);
+  };
+
+  const handleSave = async () => {
+    if (!editing) return;
+    try {
+      await updateMediaDetails(editing.id, {
+        title: editing.title,
+        caption: editing.caption,
+        takenDate: editing.takenDate,
+        visibility: editing.visibility,
+      });
+      if (targetAlbumId && targetAlbumId !== editing.albumId) {
+        const dest = albums.find((a) => a.id === targetAlbumId);
+        const orig = albums.find((a) => a.id === editing.albumId);
+        if (dest) {
+          await moveMediaToAlbum(editing, dest, orig?.photoCount ?? 0);
+        }
+      }
+      setEditing(null);
+      await onChanged();
+      showNotice('success', 'Memory updated.');
+    } catch (err) {
+      showNotice('error', getReadableErrorMessage(err));
+    }
+  };
+
+  const handleSetCover = async (item: MediaItem) => {
+    const album = albums.find((a) => a.id === item.albumId);
+    if (!album) return;
+    try {
+      await setAlbumCoverFromMedia(album, item);
+      await onChanged();
+      showNotice('success', `Set as cover for "${album.title}".`);
+    } catch (err) {
+      showNotice('error', getReadableErrorMessage(err));
+    }
+  };
+
+  const handleDelete = async (item: MediaItem) => {
+    const album = albums.find((a) => a.id === item.albumId);
+    try {
+      await deleteMediaItem(item, album?.photoCount ?? 0);
+      setConfirmDeleteId(null);
+      await onChanged();
+      showNotice('success', 'Memory deleted.');
+    } catch (err) {
+      showNotice('error', getReadableErrorMessage(err));
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <h2 className="font-serif-display text-2xl text-[#26221e]">
+          Manage Photos & Videos ({filtered.length})
+        </h2>
+        <select
+          value={albumFilter}
+          onChange={(e) => setAlbumFilter(e.target.value)}
+          className="px-3.5 py-2 text-sm bg-white border border-[#e4ddd2] rounded-lg"
+        >
+          <option value="all">All Albums</option>
+          {albums.map((a) => (
+            <option key={a.id} value={a.id}>
+              {a.title} ({a.photoCount})
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {filtered.length === 0 ? (
+        <div className="rounded-2xl border border-[#e4ddd2] bg-white p-12 text-center text-sm text-[#655d54]">
+          No photos or videos in this view yet.
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
+          {filtered.map((item) => (
+            <div
+              key={item.id}
+              className="bg-white border border-[#e4ddd2] rounded-2xl overflow-hidden flex flex-col"
+            >
+              <div className="relative aspect-[4/3] bg-[#efe9df]">
+                {item.type === 'video' ? (
+                  <>
+                    <video src={item.url} muted preload="metadata" className="w-full h-full object-cover" />
+                    <div className="absolute inset-0 flex items-center justify-center bg-black/25">
+                      <Play className="w-6 h-6 text-white fill-current" />
+                    </div>
+                  </>
+                ) : (
+                  <SafeImage
+                    src={item.thumbUrl || item.url}
+                    alt={item.title || item.albumTitle}
+                    className="w-full h-full object-cover"
+                  />
+                )}
+              </div>
+
+              <div className="p-3.5 flex-1 flex flex-col justify-between gap-3">
+                <div className="space-y-1">
+                  <p className="text-xs text-[#887f74] tabular-nums truncate">
+                    {item.albumTitle} · {item.visibility === 'public' ? 'Public' : 'Hidden'}
+                  </p>
+                  <p className="text-sm font-medium text-[#26221e] truncate">
+                    {item.title || item.caption || 'Untitled memory'}
+                  </p>
+                  {formatMemoryDate(item) && (
+                    <p className="text-xs text-[#887f74] tabular-nums">{formatMemoryDate(item)}</p>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 text-xs pt-2 border-t border-[#efe9df]">
+                  <button
+                    type="button"
+                    onClick={() => openEditor(item)}
+                    className="inline-flex items-center gap-1 text-[#26221e] hover:text-[#5e4b3a] cursor-pointer"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" /> Edit
+                  </button>
+                  {item.type === 'photo' && (
+                    <button
+                      type="button"
+                      onClick={() => handleSetCover(item)}
+                      className="inline-flex items-center gap-1 text-[#26221e] hover:text-[#5e4b3a] cursor-pointer"
+                    >
+                      <Star className="w-3.5 h-3.5" /> Cover
+                    </button>
+                  )}
+                  {confirmDeleteId === item.id ? (
+                    <span className="inline-flex items-center gap-1.5 ml-auto">
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(item)}
+                        className="text-[#7a2e22] font-semibold cursor-pointer"
+                      >
+                        Yes
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="text-[#655d54] cursor-pointer"
+                      >
+                        No
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(item.id)}
+                      className="inline-flex items-center gap-1 text-[#887f74] hover:text-[#7a2e22] ml-auto cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {editing && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-white rounded-2xl p-6 space-y-5 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h3 className="font-serif-display text-2xl text-[#26221e]">Edit Memory</h3>
+              <button
+                type="button"
+                onClick={() => setEditing(null)}
+                className="p-1 text-[#655d54] hover:text-[#26221e] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="space-y-4 text-sm">
+              <label className="block space-y-1">
+                <span className="font-medium">Title</span>
+                <input
+                  type="text"
+                  maxLength={FIELD_LIMITS.mediaTitle}
+                  value={editing.title}
+                  onChange={(e) => setEditing({ ...editing, title: e.target.value })}
+                  className="w-full px-3 py-2 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-medium">Caption</span>
+                <textarea
+                  rows={3}
+                  maxLength={FIELD_LIMITS.mediaCaption}
+                  value={editing.caption}
+                  onChange={(e) => setEditing({ ...editing, caption: e.target.value })}
+                  className="w-full px-3 py-2 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg resize-none"
+                />
+              </label>
+              <div className="grid grid-cols-2 gap-4">
+                <label className="space-y-1">
+                  <span className="font-medium">Date Taken</span>
+                  <input
+                    type="date"
+                    value={editing.takenDate}
+                    onChange={(e) => setEditing({ ...editing, takenDate: e.target.value })}
+                    className="w-full px-3 py-2 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="font-medium">Visibility</span>
+                  <select
+                    value={editing.visibility}
+                    onChange={(e) =>
+                      setEditing({ ...editing, visibility: e.target.value as Visibility })
+                    }
+                    className="w-full px-3 py-2 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+                  >
+                    <option value="public">Public</option>
+                    <option value="hidden">Hidden</option>
+                  </select>
+                </label>
+              </div>
+              <label className="block space-y-1">
+                <span className="font-medium">Move to Album</span>
+                <select
+                  value={targetAlbumId}
+                  onChange={(e) => setTargetAlbumId(e.target.value)}
+                  className="w-full px-3 py-2 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+                >
+                  {albums.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.title} ({a.category})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="flex justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditing(null)}
+                className="px-4 py-2 text-sm text-[#655d54] bg-[#f2ede5] rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleSave}
+                className="px-5 py-2 text-sm font-medium text-[#faf8f4] bg-[#5e4b3a] hover:bg-[#493a2c] rounded-lg cursor-pointer"
+              >
+                Save Changes
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// =========================================================================
+// 4. Site Settings, Hero Cover & Family Sharing
+// =========================================================================
+
+function SiteSettingsSection({
+  settings,
+  admins,
+  isBootstrappedOwner,
+  onSettingsUpdated,
+  onAdminsChanged,
+  showNotice,
+}: {
+  settings: SiteSettings;
+  admins: AdminUser[];
+  isBootstrappedOwner: boolean;
+  onSettingsUpdated: (next: SiteSettings) => void;
+  onAdminsChanged: () => Promise<void>;
+  showNotice: (type: 'success' | 'error', text: string) => void;
+}) {
+  const [form, setForm] = useState<SiteSettings>(settings);
+  const [saving, setSaving] = useState(false);
+  const [uploadingCover, setUploadingCover] = useState(false);
+  const [coverPct, setCoverPct] = useState(0);
+
+  const [newAdminUid, setNewAdminUid] = useState('');
+  const [newAdminEmail, setNewAdminEmail] = useState('');
+  const [newAdminName, setNewAdminName] = useState('');
+
+  useEffect(() => {
+    setForm(settings);
+  }, [settings]);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await saveSiteSettings(form);
+      onSettingsUpdated(form);
+      showNotice('success', 'Gallery settings saved.');
+    } catch (err) {
+      showNotice('error', getReadableErrorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCoverUpload = async (file: File) => {
+    setUploadingCover(true);
+    setCoverPct(0);
+    try {
+      const oldPath = form.coverStoragePath;
+      const uploaded = await uploadHeroCoverPhoto(file, setCoverPct);
+      const next = {
+        ...form,
+        coverPhotoUrl: uploaded.url,
+        coverStoragePath: uploaded.storagePath,
+      };
+      await saveSiteSettings(next);
+      if (oldPath) await deleteHeroCoverStorage(oldPath);
+      setForm(next);
+      onSettingsUpdated(next);
+      showNotice('success', 'Hero cover photo updated.');
+    } catch (err) {
+      showNotice('error', getReadableErrorMessage(err));
+    } finally {
+      setUploadingCover(false);
+    }
+  };
+
+  const handleResetCover = async () => {
+    try {
+      const oldPath = form.coverStoragePath;
+      const next = { ...form, coverPhotoUrl: '', coverStoragePath: '' };
+      await saveSiteSettings(next);
+      if (oldPath) await deleteHeroCoverStorage(oldPath);
+      setForm(next);
+      onSettingsUpdated(next);
+      showNotice('success', 'Reverted to default hero cover.');
+    } catch (err) {
+      showNotice('error', getReadableErrorMessage(err));
+    }
+  };
+
+  const handleAddAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newAdminUid.trim() || !newAdminEmail.trim()) return;
+    try {
+      await addCoAdmin({
+        uid: newAdminUid,
+        email: newAdminEmail,
+        displayName: newAdminName,
+      });
+      setNewAdminUid('');
+      setNewAdminEmail('');
+      setNewAdminName('');
+      await onAdminsChanged();
+      showNotice('success', 'Co-admin added.');
+    } catch (err) {
+      showNotice('error', getReadableErrorMessage(err));
+    }
+  };
+
+  return (
+    <div className="space-y-8 max-w-3xl">
+      {/* Share permanent gallery link */}
+      <div className="bg-white border border-[#e4ddd2] rounded-2xl p-6 space-y-3">
+        <h2 className="font-serif-display text-2xl text-[#26221e]">Share Gallery Link</h2>
+        <p className="text-sm text-[#655d54]">
+          Share this single permanent URL with family members. Visitors open the gallery immediately with no login required.
+        </p>
+        <ShareActions
+          path="/"
+          shareText={`Open ${settings.familyName} to see our latest family photos and albums:`}
+          label="Copy gallery URL"
+        />
+      </div>
+
+      {/* Hero cover photo */}
+      <div className="bg-white border border-[#e4ddd2] rounded-2xl p-6 space-y-4">
+        <h2 className="font-serif-display text-2xl text-[#26221e]">Homepage Cover Photo</h2>
+        <div className="aspect-[16/9] w-full overflow-hidden rounded-xl bg-[#efe9df]">
+          <SafeImage
+            src={form.coverPhotoUrl || DEFAULT_HERO_COVER}
+            alt="Homepage hero cover"
+            className="w-full h-full object-cover"
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-[#faf8f4] bg-[#5e4b3a] hover:bg-[#493a2c] rounded-lg cursor-pointer">
+            <Upload className="w-4 h-4" />
+            <span>{uploadingCover ? `Uploading ${coverPct}%` : 'Upload Cover Photo'}</span>
+            <input
+              type="file"
+              accept="image/*"
+              disabled={uploadingCover}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) handleCoverUpload(file);
+                e.target.value = '';
+              }}
+              className="hidden"
+            />
+          </label>
+          {form.coverPhotoUrl && (
+            <button
+              type="button"
+              onClick={handleResetCover}
+              className="px-4 py-2 text-sm text-[#655d54] bg-[#f2ede5] hover:bg-[#e7dfd3] rounded-lg cursor-pointer"
+            >
+              Reset to Default
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Gallery text settings */}
+      <form
+        onSubmit={handleSave}
+        className="bg-white border border-[#e4ddd2] rounded-2xl p-6 space-y-5"
+      >
+        <h2 className="font-serif-display text-2xl text-[#26221e]">Family Details & Welcome Text</h2>
+
+        <label className="block space-y-1.5 text-sm">
+          <span className="font-medium">Family Gallery Title</span>
+          <input
+            type="text"
+            required
+            maxLength={FIELD_LIMITS.familyName}
+            value={form.familyName}
+            onChange={(e) => setForm({ ...form, familyName: e.target.value })}
+            className="w-full px-3.5 py-2.5 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+          />
+        </label>
+
+        <label className="block space-y-1.5 text-sm">
+          <span className="font-medium">Hero Heading</span>
+          <input
+            type="text"
+            required
+            maxLength={FIELD_LIMITS.heroHeading}
+            value={form.heroHeading}
+            onChange={(e) => setForm({ ...form, heroHeading: e.target.value })}
+            className="w-full px-3.5 py-2.5 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+          />
+        </label>
+
+        <label className="block space-y-1.5 text-sm">
+          <span className="font-medium">Hero Subtitle</span>
+          <input
+            type="text"
+            required
+            maxLength={FIELD_LIMITS.heroSubtitle}
+            value={form.heroSubtitle}
+            onChange={(e) => setForm({ ...form, heroSubtitle: e.target.value })}
+            className="w-full px-3.5 py-2.5 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+          />
+        </label>
+
+        <label className="block space-y-1.5 text-sm">
+          <span className="font-medium">Welcome Message</span>
+          <textarea
+            rows={3}
+            required
+            maxLength={FIELD_LIMITS.welcomeMessage}
+            value={form.welcomeMessage}
+            onChange={(e) => setForm({ ...form, welcomeMessage: e.target.value })}
+            className="w-full px-3.5 py-2.5 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg resize-none"
+          />
+        </label>
+
+        <label className="block space-y-1.5 text-sm">
+          <span className="font-medium">About Page Heading</span>
+          <input
+            type="text"
+            required
+            maxLength={FIELD_LIMITS.aboutTitle}
+            value={form.aboutTitle}
+            onChange={(e) => setForm({ ...form, aboutTitle: e.target.value })}
+            className="w-full px-3.5 py-2.5 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+          />
+        </label>
+
+        <label className="block space-y-1.5 text-sm">
+          <span className="font-medium">About Our Family Story</span>
+          <textarea
+            rows={5}
+            required
+            maxLength={FIELD_LIMITS.aboutStory}
+            value={form.aboutStory}
+            onChange={(e) => setForm({ ...form, aboutStory: e.target.value })}
+            className="w-full px-3.5 py-2.5 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+          />
+        </label>
+
+        <button
+          type="submit"
+          disabled={saving}
+          className="px-5 py-2.5 text-sm font-medium text-[#faf8f4] bg-[#5e4b3a] hover:bg-[#493a2c] rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+        >
+          {saving ? 'Saving...' : 'Save Settings'}
+        </button>
+      </form>
+
+      {/* Co-Admin Access (owner only) */}
+      {isBootstrappedOwner && (
+        <div className="bg-white border border-[#e4ddd2] rounded-2xl p-6 space-y-5">
+          <div className="space-y-1">
+            <h2 className="font-serif-display text-2xl text-[#26221e]">Authorized Admins</h2>
+            <p className="text-sm text-[#655d54]">
+              Primary owner: <span className="text-[#26221e]">{BOOTSTRAPPED_ADMIN_EMAIL}</span>. Add another family member&apos;s Firebase UID if you want them to help manage Firestore metadata.
+            </p>
+          </div>
+
+          {admins.length > 0 && (
+            <div className="divide-y divide-[#efe9df] text-sm">
+              {admins.map((a) => (
+                <div key={a.uid} className="py-2.5 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="font-medium text-[#26221e] truncate">{a.displayName}</p>
+                    <p className="text-xs text-[#655d54] truncate">
+                      {a.email} · {a.uid}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await removeCoAdmin(a.uid);
+                      await onAdminsChanged();
+                      showNotice('success', 'Co-admin removed.');
+                    }}
+                    className="text-xs text-[#887f74] hover:text-[#7a2e22] shrink-0 cursor-pointer"
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <form onSubmit={handleAddAdmin} className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
+            <input
+              type="text"
+              placeholder="Firebase UID"
+              value={newAdminUid}
+              onChange={(e) => setNewAdminUid(e.target.value)}
+              className="px-3 py-2 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+            />
+            <input
+              type="email"
+              placeholder="Email address"
+              value={newAdminEmail}
+              onChange={(e) => setNewAdminEmail(e.target.value)}
+              className="px-3 py-2 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+            />
+            <div className="flex gap-2">
+              <input
+                type="text"
+                placeholder="Name"
+                value={newAdminName}
+                onChange={(e) => setNewAdminName(e.target.value)}
+                className="flex-1 min-w-0 px-3 py-2 bg-[#faf8f4] border border-[#e4ddd2] rounded-lg"
+              />
+              <button
+                type="submit"
+                className="px-4 py-2 text-xs font-medium text-[#faf8f4] bg-[#5e4b3a] rounded-lg whitespace-nowrap cursor-pointer"
+              >
+                Add
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

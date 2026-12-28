@@ -1,0 +1,330 @@
+{
+  "entities": {
+    "SiteSettings": {
+      "title": "SiteSettings",
+      "description": "Publicly displayed family gallery header, hero copy, welcome message, cover image, and About story.",
+      "type": "object",
+      "properties": {
+        "familyName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Family or gallery title."
+        },
+        "heroHeading": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Primary hero heading."
+        },
+        "heroSubtitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Hero supporting line."
+        },
+        "welcomeMessage": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600,
+          "description": "Short welcome paragraph displayed on the homepage."
+        },
+        "aboutTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Heading for the About Our Family section."
+        },
+        "aboutStory": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "description": "Longer family story copy."
+        },
+        "coverPhotoUrl": {
+          "type": "string",
+          "maxLength": 1200,
+          "pattern": "^(|https://.+)$",
+          "description": "Optional custom hero cover photo URL from Firebase Storage."
+        },
+        "coverStoragePath": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional Storage path for the custom cover photo."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of admin who last updated settings."
+        }
+      },
+      "required": [
+        "familyName",
+        "heroHeading",
+        "heroSubtitle",
+        "welcomeMessage",
+        "aboutTitle",
+        "aboutStory",
+        "coverPhotoUrl",
+        "coverStoragePath",
+        "updatedAt",
+        "updatedBy"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized gallery administrator record. Restricted from public reads to isolate PII.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt"]
+    },
+    "Album": {
+      "title": "Album",
+      "description": "Family photo album grouping related memories under a curated category.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Family Events",
+            "Weddings",
+            "Birthdays",
+            "Festivals",
+            "Family Trips",
+            "Childhood Memories",
+            "Special Moments",
+            "Other Memories"
+          ]
+        },
+        "coverUrl": {
+          "type": "string",
+          "maxLength": 1200,
+          "pattern": "^(|https://.+)$"
+        },
+        "coverThumbUrl": {
+          "type": "string",
+          "maxLength": 1200,
+          "pattern": "^(|https://.+)$"
+        },
+        "coverStoragePath": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "photoCount": {
+          "type": "integer",
+          "description": "Count of photos/videos in this album."
+        },
+        "featured": {
+          "type": "boolean"
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public", "hidden"]
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "title",
+        "description",
+        "category",
+        "coverUrl",
+        "coverThumbUrl",
+        "coverStoragePath",
+        "photoCount",
+        "featured",
+        "visibility",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MediaItem": {
+      "title": "MediaItem",
+      "description": "Metadata for an uploaded family photograph or video stored in Firebase Storage.",
+      "type": "object",
+      "properties": {
+        "albumId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "albumTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Family Events",
+            "Weddings",
+            "Birthdays",
+            "Festivals",
+            "Family Trips",
+            "Childhood Memories",
+            "Special Moments",
+            "Other Memories"
+          ]
+        },
+        "type": {
+          "type": "string",
+          "enum": ["photo", "video"]
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "caption": {
+          "type": "string",
+          "maxLength": 800
+        },
+        "takenDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "url": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 1200,
+          "pattern": "^https://.+$"
+        },
+        "thumbUrl": {
+          "type": "string",
+          "maxLength": 1200,
+          "pattern": "^(|https://.+)$"
+        },
+        "storagePath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "thumbStoragePath": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "contentType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "sizeBytes": {
+          "type": "integer"
+        },
+        "width": {
+          "type": "integer"
+        },
+        "height": {
+          "type": "integer"
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public", "hidden"]
+        },
+        "uploadedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "albumId",
+        "albumTitle",
+        "category",
+        "type",
+        "title",
+        "caption",
+        "takenDate",
+        "url",
+        "thumbUrl",
+        "storagePath",
+        "thumbStoragePath",
+        "contentType",
+        "sizeBytes",
+        "width",
+        "height",
+        "visibility",
+        "uploadedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/settings/site": {
+      "schema": { "$ref": "#/entities/SiteSettings" },
+      "description": "Public gallery metadata and editable About/hero copy."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Authorized admin users allowed to manage albums, media, and settings."
+    },
+    "/albums/{albumId}": {
+      "schema": { "$ref": "#/entities/Album" },
+      "description": "Family photo albums organized by category."
+    },
+    "/media/{mediaId}": {
+      "schema": { "$ref": "#/entities/MediaItem" },
+      "description": "Uploaded family photos and videos linked to albums and Firebase Storage."
+    }
+  }
+}

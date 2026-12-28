@@ -1,0 +1,41 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Global default deny
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isVerified() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'advaitpadhye9@gmail.com';
+    }
+
+    // Public family media: read-only for everyone, upload/delete strictly for verified admin
+    match /media/{allMedia=**} {
+      allow read: if true;
+      allow write: if isBootstrappedAdmin()
+        && request.resource != null
+        && request.resource.size < 250 * 1024 * 1024
+        && (
+          request.resource.contentType.matches('image/.*')
+          || request.resource.contentType.matches('video/.*')
+        );
+      allow delete: if isBootstrappedAdmin();
+    }
+
+    // Site hero cover photograph
+    match /site/{fileName} {
+      allow read: if true;
+      allow write: if isBootstrappedAdmin()
+        && request.resource != null
+        && request.resource.size < 25 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if isBootstrappedAdmin();
+    }
+  }
+}

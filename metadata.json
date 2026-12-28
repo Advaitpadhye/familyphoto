@@ -1,0 +1,6 @@
+{
+  "name": "Our Family Memories",
+  "description": "A warm, private-feeling family photo gallery and album archive where loved ones can explore, share, and revisit cherished moments without needing an account.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
