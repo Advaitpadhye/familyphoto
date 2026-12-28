@@ -180,8 +180,16 @@ export function PublicGallery({
           loading={false}
           showAlbumName={false}
           onSelect={(idx) => openViewer(activeAlbumMedia, idx)}
-          emptyTitle="This album is waiting for its first memory"
-          emptySubtitle="New photographs and videos uploaded to this album will appear here automatically."
+          emptyTitle={
+            activeAlbum.photoCount > 0
+              ? 'No public memories to display yet'
+              : 'This album is waiting for its first memory'
+          }
+          emptySubtitle={
+            activeAlbum.photoCount > 0
+              ? 'These items may be set to Hidden in Gallery Manager, or refresh the page to load newly uploaded memories.'
+              : 'New photographs and videos uploaded to this album will appear here automatically.'
+          }
         />
 
         {viewerState && (

@@ -37,7 +37,7 @@ function GalleryApp() {
       const [siteData, albumData, mediaData] = await Promise.all([
         fetchSiteSettings(),
         fetchPublicAlbums(),
-        fetchPublicMedia(240),
+        fetchPublicMedia(2500),
       ]);
       setSettings(siteData);
       setAlbums(albumData);

@@ -9,10 +9,15 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   Timestamp,
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
+  type Query,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
 } from 'firebase/firestore';
 import {
   deleteFileFromDrive,
@@ -415,12 +420,28 @@ export async function fetchPublicAlbums(): Promise<Album[]> {
   }
 }
 
-export async function fetchPublicMedia(maxCount = 240): Promise<MediaItem[]> {
+export async function fetchPublicMedia(maxCount = 2500): Promise<MediaItem[]> {
   const path = 'media';
   try {
-    const q = query(collection(db, path), where('visibility', '==', 'public'), limit(maxCount));
-    const snap = await getDocs(q);
-    return sortByCreatedDesc(snap.docs.map((d) => mapMediaDoc(d.id, d.data())));
+    const pageSize = Math.min(500, Math.max(1, maxCount));
+    const results: MediaItem[] = [];
+    let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+
+    while (results.length < maxCount) {
+      const remaining = Math.min(pageSize, maxCount - results.length);
+      const q: Query<DocumentData> = lastDoc
+        ? query(collection(db, path), where('visibility', '==', 'public'), startAfter(lastDoc), limit(remaining))
+        : query(collection(db, path), where('visibility', '==', 'public'), limit(remaining));
+      const snap: QuerySnapshot<DocumentData> = await getDocs(q);
+      if (snap.empty) break;
+      for (const d of snap.docs) {
+        results.push(mapMediaDoc(d.id, d.data()));
+      }
+      if (snap.docs.length < remaining) break;
+      lastDoc = snap.docs[snap.docs.length - 1];
+    }
+
+    return sortByCreatedDesc(results);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -440,11 +461,28 @@ export async function fetchAllAlbumsAdmin(): Promise<Album[]> {
   }
 }
 
-export async function fetchAllMediaAdmin(): Promise<MediaItem[]> {
+export async function fetchAllMediaAdmin(maxCount = 2500): Promise<MediaItem[]> {
   const path = 'media';
   try {
-    const snap = await getDocs(query(collection(db, path), limit(500)));
-    return sortByCreatedDesc(snap.docs.map((d) => mapMediaDoc(d.id, d.data())));
+    const pageSize = Math.min(500, Math.max(1, maxCount));
+    const results: MediaItem[] = [];
+    let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+
+    while (results.length < maxCount) {
+      const remaining = Math.min(pageSize, maxCount - results.length);
+      const q: Query<DocumentData> = lastDoc
+        ? query(collection(db, path), startAfter(lastDoc), limit(remaining))
+        : query(collection(db, path), limit(remaining));
+      const snap: QuerySnapshot<DocumentData> = await getDocs(q);
+      if (snap.empty) break;
+      for (const d of snap.docs) {
+        results.push(mapMediaDoc(d.id, d.data()));
+      }
+      if (snap.docs.length < remaining) break;
+      lastDoc = snap.docs[snap.docs.length - 1];
+    }
+
+    return sortByCreatedDesc(results);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
