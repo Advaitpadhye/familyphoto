@@ -8,6 +8,7 @@ import {
   Image as ImageIcon,
   LogOut,
   Play,
+  RefreshCw,
   Settings,
   Star,
   Trash2,
@@ -29,6 +30,8 @@ import {
 } from '../lib/firebase';
 import {
   addCoAdmin,
+  ALBUM_SHARD_SIZE,
+  appendItemsToAlbumShards,
   checkIsAuthorizedAdmin,
   createAlbum,
   deleteAlbumAndMedia,
@@ -45,6 +48,7 @@ import {
   saveMediaBatch,
   saveSiteSettings,
   setAlbumCoverFromMedia,
+  syncAlbumFromDrive,
   updateAlbum,
   updateAlbumCoverFile,
   updateMediaDetails,
@@ -74,7 +78,7 @@ interface AdminPanelProps {
 
 type AdminTab = 'upload' | 'albums' | 'media' | 'settings';
 
-const MAX_ALBUM_PHOTOS = 5000;
+const MAX_ALBUM_PHOTOS = 100000;
 
 interface QueueItem {
   id: string;
@@ -432,8 +436,10 @@ export function AdminPanel({
             </span>
             <span aria-hidden="true">·</span>
             <span>
-              <strong className="font-semibold text-[#26221e]">{media.length}</strong>{' '}
-              {media.length === 1 ? 'memory' : 'memories'}
+              <strong className="font-semibold text-[#26221e]">
+                {Math.max(media.length, albums.reduce((sum, a) => sum + a.photoCount, 0)).toLocaleString()}
+              </strong>{' '}
+              memories
             </span>
             <span aria-hidden="true">·</span>
             <span>
@@ -691,9 +697,10 @@ function UploadSection({
     let pendingSaves: PendingMediaUpload[] = [];
     let flushedCount = 0;
     let coverSaved = Boolean(album.coverUrl);
+    let shardPageHint = Math.floor(Math.max(0, album.photoCount - 1) / ALBUM_SHARD_SIZE);
     let flushPromise: Promise<void> = Promise.resolve();
 
-    // Flush Firestore metadata + album photoCount every 25 files so huge batches (up to 5,000) never lose progress
+    // Flush Firestore metadata + compact albumPages shard index every 25 files so large uploads never lose progress
     const scheduleFlush = (force = false) => {
       if (pendingSaves.length === 0) return;
       if (!force && pendingSaves.length < 25) return;
@@ -706,6 +713,11 @@ function UploadSection({
       flushedCount += batchToWrite.length;
       flushPromise = flushPromise.then(async () => {
         await saveMediaBatch(batchToWrite);
+        shardPageHint = await appendItemsToAlbumShards(
+          album,
+          batchToWrite.map((b) => b.item),
+          shardPageHint
+        );
         await finalizeAlbumAfterUploads(
           firstCover ? { ...album, coverUrl: '' } : { ...album, coverUrl: album.coverUrl || 'set' },
           batchToWrite.length,
@@ -1181,6 +1193,8 @@ function AlbumsSection({
 
   const [editingAlbum, setEditingAlbum] = useState<Album | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [syncingAlbumId, setSyncingAlbumId] = useState<string | null>(null);
+  const [syncStatus, setSyncStatus] = useState<string>('');
   const coverInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -1239,6 +1253,32 @@ function AlbumsSection({
     } catch (err) {
       if (err instanceof DriveAuthError) onDriveAuthFailure();
       showNotice('error', getReadableErrorMessage(err));
+    }
+  };
+
+  const handleSyncFromDrive = async (album: Album) => {
+    setSyncingAlbumId(album.id);
+    setSyncStatus(`Connecting to "${album.title}"...`);
+    try {
+      const res = await syncAlbumFromDrive(album, (msg) => setSyncStatus(msg));
+      await onChanged();
+      if (res.totalFound === 0) {
+        showNotice(
+          'error',
+          `No app-uploaded photos or videos were found inside "${album.title}" on Google Drive yet.`
+        );
+      } else {
+        showNotice(
+          'success',
+          `Synced ${res.totalFound.toLocaleString()} item(s) into "${album.title}" (${res.pagesWritten} fast page${res.pagesWritten === 1 ? '' : 's'}). Every photo is now visible inside the folder.`
+        );
+      }
+    } catch (err) {
+      if (err instanceof DriveAuthError) onDriveAuthFailure();
+      showNotice('error', getReadableErrorMessage(err));
+    } finally {
+      setSyncingAlbumId(null);
+      setSyncStatus('');
     }
   };
 
@@ -1423,6 +1463,19 @@ function AlbumsSection({
                         className="hidden"
                       />
                     </label>
+                    <button
+                      type="button"
+                      disabled={syncingAlbumId !== null}
+                      onClick={() => handleSyncFromDrive(album)}
+                      className="inline-flex items-center gap-1 text-[#5e4b3a] font-medium hover:text-[#26221e] disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${syncingAlbumId === album.id ? 'animate-spin' : ''}`}
+                      />
+                      <span>
+                        {syncingAlbumId === album.id ? syncStatus || 'Syncing...' : 'Sync from Drive'}
+                      </span>
+                    </button>
                     <ShareActions
                       path={`/albums/${encodeURIComponent(album.id)}`}
                       shareText={`Browse "${album.title}" on ${familyName}:`}

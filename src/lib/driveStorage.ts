@@ -7,6 +7,16 @@ export interface DriveUploadResult {
   sizeBytes: number;
 }
 
+export interface DriveListedFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  width: number;
+  height: number;
+  createdTime: number;
+}
+
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
@@ -49,6 +59,10 @@ export function getDriveVideoPreviewUrl(fileId: string): string {
 
 export function getDriveDownloadUrl(fileId: string): string {
   return `https://drive.google.com/uc?export=download&id=${fileId}`;
+}
+
+export function getDriveFolderUrl(folderId: string): string {
+  return `https://drive.google.com/drive/folders/${folderId}`;
 }
 
 async function parseDriveError(res: Response): Promise<Error> {
@@ -443,6 +457,73 @@ export async function deleteFileFromDrive(token: string, storagePath: string): P
   if (!res.ok && res.status !== 404) {
     throw await parseDriveError(res);
   }
+}
+
+export async function listFilesInDriveFolder(
+  token: string,
+  folderId: string,
+  onProgress?: (countSoFar: number) => void
+): Promise<DriveListedFile[]> {
+  const results: DriveListedFile[] = [];
+  let pageToken: string | undefined;
+
+  do {
+    const data = await retryWithBackoff(async () => {
+      const params = new URLSearchParams({
+        q: `'${folderId}' in parents and trashed=false and (mimeType contains 'image/' or mimeType contains 'video/')`,
+        fields:
+          'nextPageToken,files(id,name,mimeType,size,createdTime,imageMediaMetadata(width,height),videoMediaMetadata(width,height))',
+        pageSize: '1000',
+        spaces: 'drive',
+        orderBy: 'createdTime desc',
+      });
+      if (pageToken) {
+        params.set('pageToken', pageToken);
+      }
+      const res = await fetch(`${DRIVE_API_BASE}/files?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) throw await parseDriveError(res);
+      return (await res.json()) as {
+        nextPageToken?: string;
+        files?: Array<{
+          id: string;
+          name?: string;
+          mimeType?: string;
+          size?: string;
+          createdTime?: string;
+          imageMediaMetadata?: { width?: number; height?: number };
+          videoMediaMetadata?: { width?: number; height?: number };
+        }>;
+      };
+    });
+
+    for (const f of data.files ?? []) {
+      if (!f.id) continue;
+      const isVideo = Boolean(f.mimeType?.startsWith('video/'));
+      const width = isVideo
+        ? f.videoMediaMetadata?.width ?? 0
+        : f.imageMediaMetadata?.width ?? 0;
+      const height = isVideo
+        ? f.videoMediaMetadata?.height ?? 0
+        : f.imageMediaMetadata?.height ?? 0;
+      const parsedTime = f.createdTime ? Date.parse(f.createdTime) : NaN;
+      results.push({
+        id: f.id,
+        name: f.name || '',
+        mimeType: f.mimeType || (isVideo ? 'video/mp4' : 'image/jpeg'),
+        sizeBytes: f.size ? Math.max(0, Number(f.size) || 0) : 0,
+        width: width > 0 ? width : 0,
+        height: height > 0 ? height : 0,
+        createdTime: Number.isFinite(parsedTime) ? parsedTime : Date.now(),
+      });
+    }
+
+    onProgress?.(results.length);
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+
+  return results;
 }
 
 export function clearDriveFolderCache(): void {

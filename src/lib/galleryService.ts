@@ -25,6 +25,9 @@ import {
   ensureAlbumFolder,
   ensureRootFolder,
   extractDriveFileId,
+  getDriveImageUrl,
+  getDriveVideoPreviewUrl,
+  listFilesInDriveFolder,
   uploadFileToDrive,
 } from './driveStorage';
 import {
@@ -445,7 +448,7 @@ export async function fetchPublicAlbums(): Promise<Album[]> {
   }
 }
 
-export async function fetchPublicMedia(maxCount = 10000): Promise<MediaItem[]> {
+export async function fetchPublicMedia(maxCount = 200): Promise<MediaItem[]> {
   const path = 'media';
   try {
     const pageSize = Math.min(1000, Math.max(1, maxCount));
@@ -473,6 +476,319 @@ export async function fetchPublicMedia(maxCount = 10000): Promise<MediaItem[]> {
 }
 
 // =========================================================================
+// Compact Per-Album Shard Index (1 Firestore read serves up to 1,000 items)
+// =========================================================================
+
+export const ALBUM_SHARD_SIZE = 1000;
+
+export interface AlbumPageEntry {
+  i: string; // Google Drive fileId
+  t?: string; // optional title
+  d?: string; // optional takenDate (YYYY-MM-DD)
+  w?: number; // width
+  h?: number; // height
+  ty?: 0 | 1; // 0 = photo, 1 = video
+  pt?: string; // optional video poster Drive fileId
+  s?: number; // sizeBytes
+  c?: number; // createdAt epoch ms
+}
+
+export function albumPageDocId(albumId: string, pageIndex: number): string {
+  return `${albumId}_p${pageIndex}`;
+}
+
+function mediaItemToShardEntry(item: MediaItem): AlbumPageEntry | null {
+  const fileId = extractDriveFileId(item.storagePath);
+  if (!fileId) return null;
+  const entry: AlbumPageEntry = { i: fileId };
+  const cleanTitle = item.title.trim().slice(0, 80);
+  if (cleanTitle) entry.t = cleanTitle;
+  if (item.takenDate) entry.d = item.takenDate.slice(0, 20);
+  if (item.width > 0) entry.w = Math.round(item.width);
+  if (item.height > 0) entry.h = Math.round(item.height);
+  if (item.type === 'video') entry.ty = 1;
+  const posterId = extractDriveFileId(item.thumbStoragePath);
+  if (posterId) entry.pt = posterId;
+  if (item.sizeBytes > 0) entry.s = Math.round(item.sizeBytes);
+  if (item.createdAt) entry.c = item.createdAt.getTime();
+  return entry;
+}
+
+function expandShardEntry(
+  entry: AlbumPageEntry,
+  album: Album,
+  pageIndex: number,
+  idx: number,
+  pageVisibility: Visibility
+): MediaItem {
+  const isVideo = entry.ty === 1;
+  const url = isVideo ? getDriveVideoPreviewUrl(entry.i) : getDriveImageUrl(entry.i, 'full');
+  const thumbUrl = isVideo
+    ? entry.pt
+      ? getDriveImageUrl(entry.pt, 'thumb')
+      : ''
+    : getDriveImageUrl(entry.i, 'thumb');
+  const createdAt = typeof entry.c === 'number' && entry.c > 0 ? new Date(entry.c) : null;
+  return {
+    id: `sh_${album.id}_p${pageIndex}_${idx}_${entry.i.slice(0, 8)}`,
+    albumId: album.id,
+    albumTitle: album.title,
+    category: album.category,
+    type: isVideo ? 'video' : 'photo',
+    title: typeof entry.t === 'string' ? entry.t : '',
+    caption: '',
+    takenDate: typeof entry.d === 'string' ? entry.d : '',
+    url,
+    thumbUrl,
+    storagePath: `gdrive:${entry.i}`,
+    thumbStoragePath: entry.pt ? `gdrive:${entry.pt}` : '',
+    contentType: isVideo ? 'video/mp4' : 'image/jpeg',
+    sizeBytes: typeof entry.s === 'number' ? entry.s : 0,
+    width: typeof entry.w === 'number' ? entry.w : 0,
+    height: typeof entry.h === 'number' ? entry.h : 0,
+    visibility: pageVisibility,
+    uploadedBy: album.createdBy,
+    createdAt,
+    updatedAt: createdAt,
+  };
+}
+
+export async function fetchAlbumPage(
+  album: Album,
+  pageIndex: number
+): Promise<{ items: MediaItem[]; exists: boolean; rawCount: number }> {
+  const pageId = albumPageDocId(album.id, pageIndex);
+  try {
+    const snap = await getDoc(doc(db, 'albumPages', pageId));
+    if (!snap.exists()) {
+      return { items: [], exists: false, rawCount: 0 };
+    }
+    const data = snap.data();
+    const rawItems = Array.isArray(data.items) ? (data.items as AlbumPageEntry[]) : [];
+    const vis: Visibility = data.visibility === 'hidden' ? 'hidden' : 'public';
+    const items = rawItems
+      .filter((entry) => entry && typeof entry.i === 'string' && entry.i.length > 0)
+      .map((entry, idx) => expandShardEntry(entry, album, pageIndex, idx, vis));
+    return { items, exists: true, rawCount: rawItems.length };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.toLowerCase().includes('missing or insufficient permissions')) {
+      return { items: [], exists: false, rawCount: 0 };
+    }
+    console.warn(`Could not read album page ${pageId}:`, err);
+    return { items: [], exists: false, rawCount: 0 };
+  }
+}
+
+export async function appendItemsToAlbumShards(
+  album: Album,
+  newItems: MediaItem[],
+  startPageHint = 0
+): Promise<number> {
+  const uid = auth.currentUser?.uid;
+  if (!uid || newItems.length === 0) return startPageHint;
+
+  // Never place hidden individual uploads into a public shard
+  const eligible =
+    album.visibility === 'public'
+      ? newItems.filter((m) => m.visibility === 'public')
+      : newItems;
+  const entries = eligible
+    .map(mediaItemToShardEntry)
+    .filter((e): e is AlbumPageEntry => e !== null);
+  if (entries.length === 0) return startPageHint;
+
+  const seenIds = new Set<string>();
+  const dedupedNew: AlbumPageEntry[] = [];
+  for (const e of entries) {
+    if (!seenIds.has(e.i)) {
+      seenIds.add(e.i);
+      dedupedNew.push(e);
+    }
+  }
+
+  let pageIndex = Math.max(0, Math.floor(startPageHint));
+  let queue = [...dedupedNew];
+
+  while (queue.length > 0 && pageIndex <= 500) {
+    const pageId = albumPageDocId(album.id, pageIndex);
+    const ref = doc(db, 'albumPages', pageId);
+    const snap = await getDoc(ref);
+    const existing: AlbumPageEntry[] = snap.exists() && Array.isArray(snap.data().items)
+      ? (snap.data().items as AlbumPageEntry[])
+      : [];
+
+    if (existing.length >= ALBUM_SHARD_SIZE) {
+      pageIndex += 1;
+      continue;
+    }
+
+    const existingIds = new Set(existing.map((e) => e.i));
+    const freshForPage: AlbumPageEntry[] = [];
+    const remaining: AlbumPageEntry[] = [];
+    const capacity = ALBUM_SHARD_SIZE - existing.length;
+
+    for (const item of queue) {
+      if (existingIds.has(item.i)) continue;
+      if (freshForPage.length < capacity) {
+        freshForPage.push(item);
+      } else {
+        remaining.push(item);
+      }
+    }
+
+    if (freshForPage.length > 0) {
+      const merged = [...existing, ...freshForPage];
+      try {
+        await setDoc(ref, {
+          albumId: album.id,
+          pageIndex,
+          visibility: album.visibility,
+          items: merged,
+          updatedAt: serverTimestamp(),
+          updatedBy: uid,
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, `albumPages/${pageId}`);
+      }
+    }
+
+    queue = remaining;
+    if (queue.length > 0) pageIndex += 1;
+  }
+
+  return pageIndex;
+}
+
+export async function syncAlbumFromDrive(
+  album: Album,
+  onStatus?: (message: string) => void
+): Promise<{ totalFound: number; pagesWritten: number }> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) throw new Error('You must be signed in as admin.');
+  const token = requireDriveToken();
+
+  onStatus?.(`Opening Drive folder for "${album.title}"...`);
+  const folderId = await ensureAlbumFolder(token, album.id, album.title, album.visibility === 'public');
+
+  onStatus?.(`Scanning Google Drive folder...`);
+  const allFiles = await listFilesInDriveFolder(token, folderId, (count) => {
+    onStatus?.(`Found ${count.toLocaleString()} files in Google Drive...`);
+  });
+
+  // Skip album cover images and video poster images from main photo list
+  const posterFileIdsByName = new Map<string, string>();
+  const coverFileId = extractDriveFileId(album.coverStoragePath);
+  const contentFiles = allFiles.filter((f) => {
+    if (f.name.endsWith('_poster.jpg')) {
+      const base = f.name.replace(/_poster\.jpg$/, '');
+      posterFileIdsByName.set(base, f.id);
+      return false;
+    }
+    if (f.name.startsWith('cover_') && f.id === coverFileId) {
+      return false;
+    }
+    return true;
+  });
+
+  const seen = new Set<string>();
+  const entries: AlbumPageEntry[] = [];
+  for (const f of contentFiles) {
+    if (seen.has(f.id)) continue;
+    seen.add(f.id);
+    const isVideo = f.mimeType.startsWith('video/');
+    const cleanTitle = f.name
+      .replace(/\.[^/.]+$/, '')
+      .replace(/[_-]+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    const entry: AlbumPageEntry = { i: f.id };
+    if (cleanTitle) entry.t = cleanTitle;
+    if (f.width > 0) entry.w = Math.round(f.width);
+    if (f.height > 0) entry.h = Math.round(f.height);
+    if (isVideo) entry.ty = 1;
+    if (f.sizeBytes > 0) entry.s = Math.round(f.sizeBytes);
+    if (f.createdTime > 0) entry.c = Math.round(f.createdTime);
+    if (isVideo && posterFileIdsByName.size > 0) {
+      const matchingPoster = posterFileIdsByName.get(f.name.replace(/\.[^/.]+$/, ''));
+      if (matchingPoster) entry.pt = matchingPoster;
+    }
+    entries.push(entry);
+  }
+
+  // Split into compact 1,000-item shards
+  const chunks: AlbumPageEntry[][] = [];
+  for (let i = 0; i < entries.length; i += ALBUM_SHARD_SIZE) {
+    chunks.push(entries.slice(i, i + ALBUM_SHARD_SIZE));
+  }
+
+  onStatus?.(`Indexing ${entries.length.toLocaleString()} items across ${Math.max(1, chunks.length)} page(s)...`);
+
+  // Write shard docs in small batches (10 docs per batch keeps request payloads well under 10 MB)
+  const WRITE_BATCH_SIZE = 10;
+  for (let i = 0; i < chunks.length; i += WRITE_BATCH_SIZE) {
+    const batch = writeBatch(db);
+    for (let j = i; j < Math.min(i + WRITE_BATCH_SIZE, chunks.length); j++) {
+      const pageId = albumPageDocId(album.id, j);
+      batch.set(doc(db, 'albumPages', pageId), {
+        albumId: album.id,
+        pageIndex: j,
+        visibility: album.visibility,
+        items: chunks[j],
+        updatedAt: serverTimestamp(),
+        updatedBy: uid,
+      });
+    }
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'albumPages');
+    }
+  }
+
+  // Remove any stale trailing shard docs if the folder shrunk
+  try {
+    const existingShardsSnap = await getDocs(
+      query(collection(db, 'albumPages'), where('albumId', '==', album.id))
+    );
+    const staleDocs = existingShardsSnap.docs.filter((d) => {
+      const idx = typeof d.data().pageIndex === 'number' ? d.data().pageIndex : -1;
+      return idx >= chunks.length;
+    });
+    for (let i = 0; i < staleDocs.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const sd of staleDocs.slice(i, i + 400)) {
+        batch.delete(sd.ref);
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    console.warn('Could not clean up stale albumPages shards:', err);
+  }
+
+  // Update album photoCount and auto-set cover if missing
+  const albumUpdate: Record<string, unknown> = {
+    photoCount: entries.length,
+    updatedAt: serverTimestamp(),
+  };
+  if (!album.coverUrl) {
+    const firstPhoto = entries.find((e) => e.ty !== 1);
+    if (firstPhoto) {
+      albumUpdate.coverUrl = getDriveImageUrl(firstPhoto.i, 'full');
+      albumUpdate.coverThumbUrl = getDriveImageUrl(firstPhoto.i, 'thumb');
+      albumUpdate.coverStoragePath = `gdrive:${firstPhoto.i}`;
+    }
+  }
+  try {
+    await updateDoc(doc(db, 'albums', album.id), albumUpdate);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `albums/${album.id}`);
+  }
+
+  return { totalFound: entries.length, pagesWritten: chunks.length };
+}
+
+// =========================================================================
 // Admin Queries
 // =========================================================================
 
@@ -486,7 +802,7 @@ export async function fetchAllAlbumsAdmin(): Promise<Album[]> {
   }
 }
 
-export async function fetchAllMediaAdmin(maxCount = 10000): Promise<MediaItem[]> {
+export async function fetchAllMediaAdmin(maxCount = 500): Promise<MediaItem[]> {
   const path = 'media';
   try {
     const pageSize = Math.min(1000, Math.max(1, maxCount));
@@ -789,6 +1105,19 @@ export async function deleteAlbumAndMedia(album: Album, albumMedia: MediaItem[])
       const batch = writeBatch(db);
       batch.delete(doc(db, 'albums', album.id));
       await batch.commit();
+    }
+    // Remove compact albumPages index shards for this album
+    const shardSnap = await getDocs(
+      query(collection(db, 'albumPages'), where('albumId', '==', album.id))
+    );
+    if (!shardSnap.empty) {
+      for (let i = 0; i < shardSnap.docs.length; i += CHUNK_SIZE) {
+        const batch = writeBatch(db);
+        for (const sd of shardSnap.docs.slice(i, i + CHUNK_SIZE)) {
+          batch.delete(sd.ref);
+        }
+        await batch.commit();
+      }
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `albums/${album.id}`);

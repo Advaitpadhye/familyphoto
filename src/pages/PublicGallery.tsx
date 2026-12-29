@@ -1,11 +1,15 @@
-import { useMemo, useState } from 'react';
-import { ArrowLeft, ArrowRight, Play, Search, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { ArrowLeft, ArrowRight, Play, RefreshCw, Search, X } from 'lucide-react';
 import { AlbumCard } from '../components/AlbumCard';
 import { GalleryMasonry } from '../components/GalleryMasonry';
 import { PhotoViewer } from '../components/PhotoViewer';
 import { SafeImage } from '../components/SafeImage';
 import { ShareActions } from '../components/ShareActions';
-import { formatMemoryDate } from '../lib/galleryService';
+import {
+  ALBUM_SHARD_SIZE,
+  fetchAlbumPage,
+  formatMemoryDate,
+} from '../lib/galleryService';
 import type { RouteMatch } from '../lib/router';
 import {
   ALBUM_CATEGORIES,
@@ -40,8 +44,30 @@ export function PublicGallery({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<AlbumCategory | 'All'>('All');
   const [viewerState, setViewerState] = useState<{ items: MediaItem[]; index: number } | null>(null);
+  const [shardState, setShardState] = useState<{
+    albumId: string;
+    items: MediaItem[];
+    nextPageIndex: number;
+    hasMorePages: boolean;
+    usingShards: boolean;
+    loading: boolean;
+    loadingMore: boolean;
+  }>({
+    albumId: '',
+    items: [],
+    nextPageIndex: 0,
+    hasMorePages: false,
+    usingShards: false,
+    loading: false,
+    loadingMore: false,
+  });
 
   const heroImageSrc = settings.coverPhotoUrl || DEFAULT_HERO_COVER;
+
+  const totalArchiveCount = useMemo(
+    () => Math.max(media.length, albums.reduce((sum, a) => sum + a.photoCount, 0)),
+    [albums, media.length]
+  );
 
   const filteredAlbums = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -73,10 +99,89 @@ export function PublicGallery({
     [albums, route.albumId]
   );
 
-  const activeAlbumMedia = useMemo(
+  const loadFirstShard = useMemo(
+    () => async (album: Album) => {
+      setShardState({
+        albumId: album.id,
+        items: [],
+        nextPageIndex: 0,
+        hasMorePages: false,
+        usingShards: false,
+        loading: true,
+        loadingMore: false,
+      });
+      const res = await fetchAlbumPage(album, 0);
+      if (res.exists) {
+        setShardState({
+          albumId: album.id,
+          items: res.items,
+          nextPageIndex: 1,
+          hasMorePages:
+            res.rawCount >= ALBUM_SHARD_SIZE ||
+            (album.photoCount > res.items.length && res.rawCount > 0 && res.rawCount >= ALBUM_SHARD_SIZE),
+          usingShards: true,
+          loading: false,
+          loadingMore: false,
+        });
+      } else {
+        setShardState({
+          albumId: album.id,
+          items: [],
+          nextPageIndex: 0,
+          hasMorePages: false,
+          usingShards: false,
+          loading: false,
+          loadingMore: false,
+        });
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (route.view !== 'album-detail' || !activeAlbum) return;
+    let cancelled = false;
+    (async () => {
+      if (cancelled) return;
+      await loadFirstShard(activeAlbum);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [route.view, activeAlbum?.id, activeAlbum?.updatedAt?.getTime(), loadFirstShard]);
+
+  const handleLoadNextShardPage = async () => {
+    if (!activeAlbum || !shardState.usingShards || !shardState.hasMorePages || shardState.loadingMore) {
+      return;
+    }
+    setShardState((prev) => ({ ...prev, loadingMore: true }));
+    const res = await fetchAlbumPage(activeAlbum, shardState.nextPageIndex);
+    setShardState((prev) => {
+      if (prev.albumId !== activeAlbum.id) return prev;
+      if (!res.exists) {
+        return { ...prev, hasMorePages: false, loadingMore: false };
+      }
+      return {
+        ...prev,
+        items: [...prev.items, ...res.items],
+        nextPageIndex: prev.nextPageIndex + 1,
+        hasMorePages: res.rawCount >= ALBUM_SHARD_SIZE,
+        loadingMore: false,
+      };
+    });
+  };
+
+  const legacyAlbumMedia = useMemo(
     () => (activeAlbum ? media.filter((m) => m.albumId === activeAlbum.id) : []),
     [activeAlbum, media]
   );
+
+  const isCurrentShard = Boolean(activeAlbum && shardState.albumId === activeAlbum.id);
+  const activeAlbumLoading = Boolean(
+    activeAlbum && (!isCurrentShard || shardState.loading)
+  );
+  const activeAlbumMedia =
+    isCurrentShard && shardState.usingShards ? shardState.items : legacyAlbumMedia;
 
   const openViewer = (items: MediaItem[], index: number) => {
     if (items.length === 0) return;
@@ -154,7 +259,10 @@ export function PublicGallery({
                 <span>{activeAlbum.category}</span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  {activeAlbumMedia.length === 1 ? '1 memory' : `${activeAlbumMedia.length} memories`}
+                  {(() => {
+                    const count = Math.max(activeAlbum.photoCount, activeAlbumMedia.length);
+                    return count === 1 ? '1 memory' : `${count.toLocaleString()} memories`;
+                  })()}
                 </span>
               </div>
               <h1 className="font-serif-display text-4xl sm:text-5xl font-medium tracking-tight text-[#26221e] text-balance">
@@ -167,30 +275,54 @@ export function PublicGallery({
               )}
             </div>
 
-            <ShareActions
-              path={`/albums/${encodeURIComponent(activeAlbum.id)}`}
-              shareText={`Look through our "${activeAlbum.title}" album on ${settings.familyName}:`}
-              label="Copy album link"
-            />
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => loadFirstShard(activeAlbum)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#5e4b3a] bg-[#f2ede5] hover:bg-[#e7dfd3] rounded-lg transition-colors cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${activeAlbumLoading ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+              <ShareActions
+                path={`/albums/${encodeURIComponent(activeAlbum.id)}`}
+                shareText={`Look through our "${activeAlbum.title}" album on ${settings.familyName}:`}
+                label="Copy album link"
+              />
+            </div>
           </div>
         </div>
 
         <GalleryMasonry
           items={activeAlbumMedia}
-          loading={false}
+          loading={activeAlbumLoading}
+          pageSize={40}
           showAlbumName={false}
           onSelect={(idx) => openViewer(activeAlbumMedia, idx)}
           emptyTitle={
             activeAlbum.photoCount > 0
-              ? 'No public memories to display yet'
+              ? 'No public memories loaded yet'
               : 'This album is waiting for its first memory'
           }
           emptySubtitle={
             activeAlbum.photoCount > 0
-              ? 'These items may be set to Hidden in Gallery Manager, or refresh the page to load newly uploaded memories.'
+              ? 'Open Gallery Manager → Albums and click "Sync from Drive" to index all photos in this folder, or tap Refresh above.'
               : 'New photographs and videos uploaded to this album will appear here automatically.'
           }
         />
+
+        {isCurrentShard && shardState.usingShards && shardState.hasMorePages && (
+          <div className="pt-2 flex justify-center">
+            <button
+              type="button"
+              disabled={shardState.loadingMore}
+              onClick={handleLoadNextShardPage}
+              className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-medium text-[#faf8f4] bg-[#5e4b3a] hover:bg-[#493a2c] rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+            >
+              {shardState.loadingMore ? 'Loading next 1,000...' : 'Load next 1,000 memories'}
+            </button>
+          </div>
+        )}
 
         {viewerState && (
           <PhotoViewer
@@ -351,7 +483,7 @@ export function PublicGallery({
               <p className="text-sm text-[#26221e] tabular-nums">
                 {albums.length} {albums.length === 1 ? 'album' : 'albums'}
                 {' · '}
-                {media.length} {media.length === 1 ? 'memory' : 'memories'}
+                {totalArchiveCount.toLocaleString()} {totalArchiveCount === 1 ? 'memory' : 'memories'}
               </p>
             </div>
             <div className="space-y-3">

@@ -313,5 +313,43 @@ service cloud.firestore {
         );
       allow delete: if isValidId(mediaId) && isAdmin();
     }
+    // Validation Blueprint: AlbumPage (compact shard holding up to 1,000 photos/videos per doc)
+    function isValidAlbumPage(data) {
+      return data.keys().hasAll([
+          'albumId',
+          'pageIndex',
+          'visibility',
+          'items',
+          'updatedAt',
+          'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'albumId',
+          'pageIndex',
+          'visibility',
+          'items',
+          'updatedAt',
+          'updatedBy'
+        ])
+        && isValidId(data.albumId)
+        && data.pageIndex is int && data.pageIndex >= 0 && data.pageIndex <= 500
+        && data.visibility is string && data.visibility in ['public', 'hidden']
+        && data.items is list && data.items.size() <= 1000
+        && data.updatedAt == request.time
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && isValidId(data.updatedBy);
+    }
+
+    // Compact per-album photo index shards: 1 Firestore read serves up to 1,000 memories
+    match /albumPages/{pageId} {
+      allow get: if isValidId(pageId) && (
+        (existing().visibility == 'public') || isAdmin()
+      );
+      allow list: if isAdmin();
+      allow create, update: if isVerified()
+        && isValidId(pageId)
+        && isAdmin()
+        && isValidAlbumPage(incoming());
+      allow delete: if isValidId(pageId) && isAdmin();
+    }
   }
 }
