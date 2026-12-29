@@ -236,6 +236,9 @@ function isTransientDriveError(err: unknown): boolean {
     msg.includes('rate limit') ||
     msg.includes('ratelimitexceeded') ||
     msg.includes('userratelimitexceeded') ||
+    msg.includes('queries per minute') ||
+    msg.includes('too many requests') ||
+    msg.includes('quota metric') ||
     msg.includes('internal error') ||
     msg.includes('backend error') ||
     msg.includes('network error') ||

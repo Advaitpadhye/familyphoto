@@ -233,7 +233,9 @@ async function prepareImageForDrive(
         }
         bitmap.close();
 
-        const useOptimized = Boolean(candidateFull && candidateFull.size < file.size * 0.92);
+        const useOptimized = Boolean(
+          candidateFull && candidateFull.size > 0 && candidateFull.size < file.size * 0.92
+        );
         return {
           width: useOptimized ? finalW : width,
           height: useOptimized ? finalH : height,

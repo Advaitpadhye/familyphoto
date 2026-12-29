@@ -642,8 +642,8 @@ function UploadSection({
       flushPromise = flushPromise.then(() => saveMediaBatch(batchToWrite));
     };
 
-    // 10 parallel uploads for photos (single multipart call each, zero per-file permission overhead)
-    const CONCURRENCY = pending.some((p) => p.isVideo) ? 3 : 10;
+    // 6 parallel uploads for photos: fast throughput without triggering Drive burst rate limits
+    const CONCURRENCY = pending.some((p) => p.isVideo) ? 3 : 6;
     let cursor = 0;
 
     const updateEta = () => {
