@@ -445,10 +445,10 @@ export async function fetchPublicAlbums(): Promise<Album[]> {
   }
 }
 
-export async function fetchPublicMedia(maxCount = 2500): Promise<MediaItem[]> {
+export async function fetchPublicMedia(maxCount = 10000): Promise<MediaItem[]> {
   const path = 'media';
   try {
-    const pageSize = Math.min(500, Math.max(1, maxCount));
+    const pageSize = Math.min(1000, Math.max(1, maxCount));
     const results: MediaItem[] = [];
     let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
 
@@ -486,10 +486,10 @@ export async function fetchAllAlbumsAdmin(): Promise<Album[]> {
   }
 }
 
-export async function fetchAllMediaAdmin(maxCount = 2500): Promise<MediaItem[]> {
+export async function fetchAllMediaAdmin(maxCount = 10000): Promise<MediaItem[]> {
   const path = 'media';
   try {
-    const pageSize = Math.min(500, Math.max(1, maxCount));
+    const pageSize = Math.min(1000, Math.max(1, maxCount));
     const results: MediaItem[] = [];
     let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
 
@@ -756,24 +756,40 @@ export async function deleteAlbumAndMedia(album: Album, albumMedia: MediaItem[])
     throw new DriveAuthError('Please connect Google Drive before deleting Drive-hosted album files.');
   }
 
-  // Delete Drive files in parallel batches
+  // Delete Drive files in controlled waves of 6 so large albums (up to 5,000 items) never hit burst limits
+  const DELETE_CONCURRENCY = 6;
+  let deleteCursor = 0;
   await Promise.all(
-    albumMedia.map(async (m) => {
-      await safeDeleteDriveAsset(token, m.storagePath);
-      if (m.thumbStoragePath) {
-        await safeDeleteDriveAsset(token, m.thumbStoragePath);
+    Array.from({ length: Math.min(DELETE_CONCURRENCY, albumMedia.length) }, async () => {
+      while (deleteCursor < albumMedia.length) {
+        const m = albumMedia[deleteCursor++];
+        await safeDeleteDriveAsset(token, m.storagePath);
+        if (m.thumbStoragePath) {
+          await safeDeleteDriveAsset(token, m.thumbStoragePath);
+        }
       }
     })
   );
 
-  const batch = writeBatch(db);
-  for (const m of albumMedia) {
-    batch.delete(doc(db, 'media', m.id));
-  }
-  batch.delete(doc(db, 'albums', album.id));
-
+  // Commit Firestore deletes in safe chunks of 450 (Firestore max batch is 500)
+  const CHUNK_SIZE = 450;
   try {
-    await batch.commit();
+    for (let i = 0; i < albumMedia.length; i += CHUNK_SIZE) {
+      const chunk = albumMedia.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const m of chunk) {
+        batch.delete(doc(db, 'media', m.id));
+      }
+      if (i + CHUNK_SIZE >= albumMedia.length) {
+        batch.delete(doc(db, 'albums', album.id));
+      }
+      await batch.commit();
+    }
+    if (albumMedia.length === 0) {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'albums', album.id));
+      await batch.commit();
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `albums/${album.id}`);
   }

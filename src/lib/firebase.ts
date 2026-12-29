@@ -1,9 +1,11 @@
 import { initializeApp } from 'firebase/app';
 import {
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -47,9 +49,35 @@ export function clearCachedDriveAccessToken(): void {
   cachedDriveAccessToken = null;
 }
 
-export async function signInWithGoogleAndDrive(): Promise<{
+function isInsideIframe(): boolean {
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+export async function completeGoogleRedirectResult(): Promise<{
   user: User;
   accessToken: string | null;
+} | null> {
+  try {
+    const result = await getRedirectResult(auth);
+    if (!result) return null;
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (credential?.accessToken) {
+      cachedDriveAccessToken = credential.accessToken;
+    }
+    return { user: result.user, accessToken: cachedDriveAccessToken };
+  } catch {
+    return null;
+  }
+}
+
+export async function signInWithGoogleAndDrive(): Promise<{
+  user: User | null;
+  accessToken: string | null;
+  redirecting?: boolean;
 }> {
   isSigningIn = true;
   try {
@@ -59,6 +87,17 @@ export async function signInWithGoogleAndDrive(): Promise<{
       cachedDriveAccessToken = credential.accessToken;
     }
     return { user: result.user, accessToken: cachedDriveAccessToken };
+  } catch (err) {
+    const code = (err as { code?: string })?.code ?? '';
+    const msg = err instanceof Error ? err.message : String(err);
+    const isPopupBlocked =
+      code === 'auth/popup-blocked' || msg.includes('auth/popup-blocked');
+
+    if (isPopupBlocked && !isInsideIframe()) {
+      await signInWithRedirect(auth, googleProvider);
+      return { user: null, accessToken: null, redirecting: true };
+    }
+    throw err;
   } finally {
     isSigningIn = false;
   }
@@ -145,6 +184,12 @@ export function getReadableErrorMessage(error: unknown): string {
   }
   if (raw.includes('auth/popup-closed-by-user')) {
     return 'Sign-in popup was closed before completing.';
+  }
+  if (raw.includes('auth/cancelled-popup-request')) {
+    return 'A sign-in popup is already open. Please finish or close it and try again.';
+  }
+  if (raw.includes('auth/popup-blocked')) {
+    return 'Your browser blocked the Google sign-in popup. Allow popups for this site in your address bar (or open the app in a new tab), then click Sign in with Google again.';
   }
   if (raw.includes('auth/unauthorized-domain')) {
     return 'This domain is not yet allowlisted in Firebase Authentication → Settings → Authorized domains.';

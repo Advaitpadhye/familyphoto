@@ -21,6 +21,7 @@ import {
   auth,
   BOOTSTRAPPED_ADMIN_EMAIL,
   clearCachedDriveAccessToken,
+  completeGoogleRedirectResult,
   getCachedDriveAccessToken,
   getReadableErrorMessage,
   signInWithGoogleAndDrive,
@@ -73,10 +74,11 @@ interface AdminPanelProps {
 
 type AdminTab = 'upload' | 'albums' | 'media' | 'settings';
 
+const MAX_ALBUM_PHOTOS = 5000;
+
 interface QueueItem {
   id: string;
   file: File;
-  previewUrl: string;
   isVideo: boolean;
   title: string;
   caption: string;
@@ -84,6 +86,39 @@ interface QueueItem {
   status: 'queued' | 'preparing' | 'uploading' | 'saving' | 'done' | 'error';
   progress: number;
   error?: string;
+}
+
+function QueuePreviewThumb({
+  file,
+  isVideo,
+  alt,
+}: {
+  file: File;
+  isVideo: boolean;
+  alt: string;
+}) {
+  const [url, setUrl] = useState<string>('');
+
+  useEffect(() => {
+    const objectUrl = URL.createObjectURL(file);
+    setUrl(objectUrl);
+    return () => {
+      URL.revokeObjectURL(objectUrl);
+    };
+  }, [file]);
+
+  if (!url) return null;
+  if (isVideo) {
+    return (
+      <>
+        <video src={url} muted className="w-full h-full object-cover" />
+        <div className="absolute inset-0 flex items-center justify-center bg-black/25">
+          <Play className="w-5 h-5 text-white fill-current" />
+        </div>
+      </>
+    );
+  }
+  return <img src={url} alt={alt} loading="lazy" decoding="async" className="w-full h-full object-cover" />;
 }
 
 function GoogleSignInButton({
@@ -157,6 +192,11 @@ export function AdminPanel({
   }, []);
 
   useEffect(() => {
+    completeGoogleRedirectResult().then((res) => {
+      if (res?.accessToken) {
+        setDriveConnected(true);
+      }
+    });
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
       setAuthError('');
@@ -216,6 +256,7 @@ export function AdminPanel({
     setConnectingDrive(true);
     try {
       const res = await signInWithGoogleAndDrive();
+      if (res.redirecting) return;
       setDriveConnected(Boolean(res.accessToken));
       if (!res.accessToken) {
         showNotice('error', 'Signed in, but Google Drive permission was not granted. Click "Connect Google Drive" to upload.');
@@ -231,6 +272,7 @@ export function AdminPanel({
     setConnectingDrive(true);
     try {
       const res = await signInWithGoogleAndDrive();
+      if (res.redirecting) return;
       if (res.accessToken) {
         setDriveConnected(true);
         showNotice('success', 'Google Drive connected. Ready to upload to your 5 TB Drive.');
@@ -576,12 +618,32 @@ function UploadSection({
       return;
     }
 
-    const nextItems: QueueItem[] = arr.map((file) => {
+    const activeAlbum = albums.find((a) => a.id === selectedAlbumId);
+    const existingCount = activeAlbum?.photoCount ?? 0;
+    const queuedCount = queue.filter((q) => q.status !== 'done').length;
+    const remainingSlots = Math.max(0, MAX_ALBUM_PHOTOS - existingCount - queuedCount);
+
+    if (remainingSlots === 0) {
+      showNotice(
+        'error',
+        `This album has reached the ${MAX_ALBUM_PHOTOS.toLocaleString()} item limit. Create another album to keep uploading.`
+      );
+      return;
+    }
+
+    const accepted = arr.slice(0, remainingSlots);
+    if (arr.length > accepted.length) {
+      showNotice(
+        'error',
+        `Added ${accepted.length.toLocaleString()} files (capped at ${MAX_ALBUM_PHOTOS.toLocaleString()} items per album). Create another album for the remaining ${arr.length - accepted.length}.`
+      );
+    }
+
+    const nextItems: QueueItem[] = accepted.map((file, i) => {
       const baseName = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim();
       return {
-        id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        id: `${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`,
         file,
-        previewUrl: URL.createObjectURL(file),
         isVideo: file.type.startsWith('video/'),
         title: baseName.slice(0, FIELD_LIMITS.mediaTitle),
         caption: '',
@@ -594,11 +656,7 @@ function UploadSection({
   };
 
   const removeQueueItem = (id: string) => {
-    setQueue((prev) => {
-      const found = prev.find((q) => q.id === id);
-      if (found) URL.revokeObjectURL(found.previewUrl);
-      return prev.filter((q) => q.id !== id);
-    });
+    setQueue((prev) => prev.filter((q) => q.id !== id));
   };
 
   const updateQueueField = (
@@ -631,15 +689,29 @@ function UploadSection({
     let firstErrorMsg: string | null = null;
     let coverCandidate: MediaItem | null = null;
     let pendingSaves: PendingMediaUpload[] = [];
+    let flushedCount = 0;
+    let coverSaved = Boolean(album.coverUrl);
     let flushPromise: Promise<void> = Promise.resolve();
 
-    // Flush Firestore metadata in batches of 20 so upload slots never wait on Firestore
+    // Flush Firestore metadata + album photoCount every 25 files so huge batches (up to 5,000) never lose progress
     const scheduleFlush = (force = false) => {
       if (pendingSaves.length === 0) return;
-      if (!force && pendingSaves.length < 20) return;
+      if (!force && pendingSaves.length < 25) return;
       const batchToWrite = pendingSaves;
       pendingSaves = [];
-      flushPromise = flushPromise.then(() => saveMediaBatch(batchToWrite));
+      const firstCover = !coverSaved
+        ? batchToWrite.find((b) => b.item.type === 'photo' || b.item.thumbUrl)?.item ?? null
+        : null;
+      if (firstCover) coverSaved = true;
+      flushedCount += batchToWrite.length;
+      flushPromise = flushPromise.then(async () => {
+        await saveMediaBatch(batchToWrite);
+        await finalizeAlbumAfterUploads(
+          firstCover ? { ...album, coverUrl: '' } : { ...album, coverUrl: album.coverUrl || 'set' },
+          batchToWrite.length,
+          firstCover
+        );
+      });
     };
 
     // 6 parallel uploads for photos: fast throughput without triggering Drive burst rate limits
@@ -744,12 +816,13 @@ function UploadSection({
       Array.from({ length: Math.min(CONCURRENCY, pending.length) }, () => uploadWorker())
     );
 
-    // Finalize all batched Firestore writes in one go
+    // Flush any remaining Firestore metadata writes & cover update
     try {
       scheduleFlush(true);
       await flushPromise;
-      if (successCount > 0) {
-        await finalizeAlbumAfterUploads(album, successCount, coverCandidate);
+      const unflushed = successCount - flushedCount;
+      if (unflushed > 0) {
+        await finalizeAlbumAfterUploads(album, unflushed, coverCandidate);
       }
     } catch (err) {
       showNotice('error', getReadableErrorMessage(err));
@@ -901,7 +974,7 @@ function UploadSection({
         </p>
         <p className="text-sm text-[#655d54] mt-1">
           {driveConnected
-            ? 'Files upload straight into your Google Drive "Our Family Memories" folder and appear instantly for your family.'
+            ? `Up to ${MAX_ALBUM_PHOTOS.toLocaleString()} items per album — files upload straight into your Google Drive "Our Family Memories" folder.`
             : 'Select your files now, then click "Connect Google Drive" above to start uploading.'}
         </p>
       </div>
@@ -910,9 +983,9 @@ function UploadSection({
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="font-serif-display text-2xl text-[#26221e] tabular-nums">
-              Upload Queue ({queue.length})
+              Upload Queue ({queue.length.toLocaleString()})
               <span className="ml-2 text-sm font-sans text-[#655d54]">
-                {queue.filter((q) => q.status === 'done').length} done
+                {queue.filter((q) => q.status === 'done').length.toLocaleString()} done
                 {queue.some((q) => q.status === 'error')
                   ? ` · ${queue.filter((q) => q.status === 'error').length} failed`
                   : ''}
@@ -933,10 +1006,7 @@ function UploadSection({
               ) : (
                 <button
                   type="button"
-                  onClick={() => {
-                    queue.forEach((q) => URL.revokeObjectURL(q.previewUrl));
-                    setQueue([]);
-                  }}
+                  onClick={() => setQueue([])}
                   className="px-4 py-2 text-xs font-medium text-[#655d54] hover:text-[#26221e] bg-[#f2ede5] rounded-lg cursor-pointer"
                 >
                   Clear Queue
@@ -990,16 +1060,7 @@ function UploadSection({
                 className="flex flex-col sm:flex-row gap-4 p-4 bg-white border border-[#e4ddd2] rounded-2xl"
               >
                 <div className="relative w-full sm:w-28 aspect-[4/3] sm:aspect-square rounded-xl overflow-hidden bg-[#efe9df] shrink-0">
-                  {item.isVideo ? (
-                    <>
-                      <video src={item.previewUrl} muted className="w-full h-full object-cover" />
-                      <div className="absolute inset-0 flex items-center justify-center bg-black/25">
-                        <Play className="w-5 h-5 text-white fill-current" />
-                      </div>
-                    </>
-                  ) : (
-                    <img src={item.previewUrl} alt={item.title} className="w-full h-full object-cover" />
-                  )}
+                  <QueuePreviewThumb file={item.file} isVideo={item.isVideo} alt={item.title} />
                 </div>
 
                 <div className="flex-1 min-w-0 space-y-3">
@@ -1529,6 +1590,7 @@ function MediaSection({
   showNotice: (type: 'success' | 'error', text: string) => void;
 }) {
   const [albumFilter, setAlbumFilter] = useState<string>('all');
+  const [visibleLimit, setVisibleLimit] = useState<number>(60);
   const [editing, setEditing] = useState<MediaItem | null>(null);
   const [targetAlbumId, setTargetAlbumId] = useState<string>('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -1537,6 +1599,10 @@ function MediaSection({
     () => (albumFilter === 'all' ? media : media.filter((m) => m.albumId === albumFilter)),
     [media, albumFilter]
   );
+
+  useEffect(() => {
+    setVisibleLimit(60);
+  }, [albumFilter]);
 
   const openEditor = (item: MediaItem) => {
     setEditing({ ...item });
@@ -1618,7 +1684,7 @@ function MediaSection({
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
-          {filtered.map((item) => (
+          {filtered.slice(0, visibleLimit).map((item) => (
             <div
               key={item.id}
               className="bg-white border border-[#e4ddd2] rounded-2xl overflow-hidden flex flex-col"
@@ -1708,6 +1774,18 @@ function MediaSection({
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {filtered.length > visibleLimit && (
+        <div className="text-center pt-2">
+          <button
+            type="button"
+            onClick={() => setVisibleLimit((n) => n + 60)}
+            className="px-5 py-2.5 text-sm font-medium text-[#26221e] bg-[#f2ede5] hover:bg-[#e7dfd3] rounded-lg cursor-pointer"
+          >
+            Load More ({(filtered.length - visibleLimit).toLocaleString()} remaining)
+          </button>
         </div>
       )}
 
