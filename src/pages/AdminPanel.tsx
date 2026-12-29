@@ -41,13 +41,15 @@ import {
   formatMemoryDate,
   moveMediaToAlbum,
   removeCoAdmin,
+  saveMediaBatch,
   saveSiteSettings,
   setAlbumCoverFromMedia,
   updateAlbum,
   updateAlbumCoverFile,
   updateMediaDetails,
   uploadHeroCoverPhoto,
-  uploadMediaFile,
+  uploadMediaToDriveOnly,
+  type PendingMediaUpload,
   type UploadQualityMode,
 } from '../lib/galleryService';
 import {
@@ -622,13 +624,26 @@ function UploadSection({
     const startTime = performance.now();
     let successCount = 0;
     let errorCount = 0;
+    let totalOriginalBytes = 0;
+    let totalUploadedBytes = 0;
     let consecutiveConfigErrors = 0;
     let abortedForConfig: string | null = null;
     let firstErrorMsg: string | null = null;
     let coverCandidate: MediaItem | null = null;
+    let pendingSaves: PendingMediaUpload[] = [];
+    let flushPromise: Promise<void> = Promise.resolve();
 
-    // 8 parallel uploads for photos (single multipart call each, zero per-file permission overhead)
-    const CONCURRENCY = pending.some((p) => p.isVideo) ? 4 : 8;
+    // Flush Firestore metadata in batches of 20 so upload slots never wait on Firestore
+    const scheduleFlush = (force = false) => {
+      if (pendingSaves.length === 0) return;
+      if (!force && pendingSaves.length < 20) return;
+      const batchToWrite = pendingSaves;
+      pendingSaves = [];
+      flushPromise = flushPromise.then(() => saveMediaBatch(batchToWrite));
+    };
+
+    // 10 parallel uploads for photos (single multipart call each, zero per-file permission overhead)
+    const CONCURRENCY = pending.some((p) => p.isVideo) ? 3 : 10;
     let cursor = 0;
 
     const updateEta = () => {
@@ -640,10 +655,11 @@ function UploadSection({
       const elapsedSec = (performance.now() - startTime) / 1000;
       const rate = finished / Math.max(0.1, elapsedSec);
       const remainingSec = Math.max(1, Math.round((pending.length - finished) / rate));
+      const rateText = rate >= 1 ? `${rate.toFixed(1)}/s` : `${(rate * 60).toFixed(0)}/m`;
       setEtaText(
         remainingSec >= 60
-          ? `~${Math.ceil(remainingSec / 60)}m left`
-          : `~${remainingSec}s left`
+          ? `${rateText} · ~${Math.ceil(remainingSec / 60)}m left`
+          : `${rateText} · ~${remainingSec}s left`
       );
     };
 
@@ -660,7 +676,7 @@ function UploadSection({
           )
         );
         try {
-          const created = await uploadMediaFile({
+          const uploaded = await uploadMediaToDriveOnly({
             file: item.file,
             album,
             title: item.title,
@@ -671,7 +687,7 @@ function UploadSection({
             deferAlbumUpdate: true,
             onProgress: (pct, stage) => {
               // Throttle React re-renders during large parallel batches
-              if (stage === lastStage && pct < 100 && pct - lastPct < 15) return;
+              if (stage === lastStage && pct < 100 && pct - lastPct < 20) return;
               lastStage = stage;
               lastPct = pct;
               setQueue((prev) =>
@@ -680,9 +696,14 @@ function UploadSection({
             },
           });
           consecutiveConfigErrors = 0;
-          if (!coverCandidate && (created.type === 'photo' || created.thumbUrl)) {
-            coverCandidate = created;
+          totalOriginalBytes += uploaded.originalBytes;
+          totalUploadedBytes += uploaded.uploadedBytes;
+          if (!coverCandidate && (uploaded.item.type === 'photo' || uploaded.item.thumbUrl)) {
+            coverCandidate = uploaded.item;
           }
+          pendingSaves.push(uploaded);
+          scheduleFlush(false);
+
           setQueue((prev) =>
             prev.map((q) => (q.id === item.id ? { ...q, status: 'done', progress: 100 } : q))
           );
@@ -723,15 +744,23 @@ function UploadSection({
       Array.from({ length: Math.min(CONCURRENCY, pending.length) }, () => uploadWorker())
     );
 
-    if (successCount > 0) {
-      try {
+    // Finalize all batched Firestore writes in one go
+    try {
+      scheduleFlush(true);
+      await flushPromise;
+      if (successCount > 0) {
         await finalizeAlbumAfterUploads(album, successCount, coverCandidate);
-      } catch (err) {
-        showNotice('error', getReadableErrorMessage(err));
       }
+    } catch (err) {
+      showNotice('error', getReadableErrorMessage(err));
     }
 
     const elapsedSec = ((performance.now() - startTime) / 1000).toFixed(1);
+    const savedBytes = Math.max(0, totalOriginalBytes - totalUploadedBytes);
+    const savedNote =
+      savedBytes > 1024 * 1024
+        ? ` (compressed ${formatBytes(totalOriginalBytes)} → ${formatBytes(totalUploadedBytes)})`
+        : '';
     const wasCanceled = cancelRef.current;
     cancelRef.current = false;
     setEtaText('');
@@ -747,7 +776,7 @@ function UploadSection({
     } else if (successCount > 0 && errorCount === 0) {
       showNotice(
         'success',
-        `Uploaded ${successCount} ${successCount === 1 ? 'memory' : 'memories'} to "${album.title}" in ${elapsedSec}s.`
+        `Uploaded ${successCount} ${successCount === 1 ? 'memory' : 'memories'} to "${album.title}" in ${elapsedSec}s${savedNote}.`
       );
     } else if (errorCount > 0) {
       showNotice(
@@ -829,7 +858,7 @@ function UploadSection({
             disabled={uploading}
             className="w-full px-3 py-2.5 text-sm bg-[#faf8f4] border border-[#e4ddd2] rounded-lg text-[#26221e]"
           >
-            <option value="web">Fastest (2048px JPEG, ~500 KB)</option>
+            <option value="web">Fastest (1600px JPEG, ~250 KB)</option>
             <option value="high">High Quality (2560px JPEG)</option>
             <option value="original">Original File (uncompressed)</option>
           </select>
@@ -953,7 +982,7 @@ function UploadSection({
                   s === 'error' ? 0 : s === 'uploading' || s === 'preparing' || s === 'saving' ? 1 : s === 'queued' ? 2 : 3;
                 return rank(a.status) - rank(b.status);
               });
-              const maxVisible = showAllQueue ? sorted.length : Math.max(24, sorted.filter((q) => q.status === 'error' || q.status === 'uploading' || q.status === 'preparing' || q.status === 'saving').length);
+              const maxVisible = showAllQueue ? sorted.length : Math.max(12, sorted.filter((q) => q.status === 'error' || q.status === 'uploading' || q.status === 'preparing' || q.status === 'saving').length);
               return sorted.slice(0, maxVisible);
             })().map((item) => (
               <div
@@ -1044,7 +1073,7 @@ function UploadSection({
                 </div>
               </div>
             ))}
-            {queue.length > 24 && (
+            {queue.length > 12 && (
               <div className="text-center pt-2">
                 <button
                   type="button"

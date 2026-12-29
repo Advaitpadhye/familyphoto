@@ -159,11 +159,30 @@ function canvasToJpegBlob(canvas: HTMLCanvasElement, quality: number): Promise<B
   });
 }
 
+// Limit simultaneous full-resolution DSLR image decodes so laptops/phones never thrash RAM
+let activeImageDecodes = 0;
+const decodeWaiters: Array<() => void> = [];
+const MAX_CONCURRENT_DECODES = 3;
+
+async function withDecodeSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeImageDecodes >= MAX_CONCURRENT_DECODES) {
+    await new Promise<void>((resolve) => decodeWaiters.push(resolve));
+  }
+  activeImageDecodes += 1;
+  try {
+    return await fn();
+  } finally {
+    activeImageDecodes -= 1;
+    const next = decodeWaiters.shift();
+    if (next) next();
+  }
+}
+
 async function prepareImageForDrive(
   file: File,
   optimizeFull = false,
-  maxFullDimension = 2048,
-  jpegQuality = 0.8
+  maxFullDimension = 1600,
+  jpegQuality = 0.78
 ): Promise<ImagePrepResult> {
   if (!file.type.startsWith('image/')) {
     return { width: 0, height: 0, thumbnailBlob: null, optimizedBlob: null };
@@ -171,58 +190,61 @@ async function prepareImageForDrive(
   if (file.type === 'image/gif' || file.type === 'image/svg+xml') {
     return { width: 0, height: 0, thumbnailBlob: null, optimizedBlob: null };
   }
-
-  // Fast off-main-thread decode when supported (Chrome/Edge/Firefox/modern Safari)
-  if (typeof createImageBitmap === 'function') {
-    try {
-      const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
-      const width = bitmap.width || 0;
-      const height = bitmap.height || 0;
-      const maxDim = Math.max(width, height);
-      const shouldOptimize =
-        optimizeFull && (maxDim > maxFullDimension || file.size > 700 * 1024);
-
-      if (!shouldOptimize || width === 0 || height === 0) {
-        bitmap.close();
-        return { width, height, thumbnailBlob: null, optimizedBlob: null };
-      }
-
-      const scale = Math.min(1, maxFullDimension / maxDim);
-      const finalW = Math.max(1, Math.round(width * scale));
-      const finalH = Math.max(1, Math.round(height * scale));
-      let candidateFull: Blob | null = null;
-
-      if (typeof OffscreenCanvas !== 'undefined') {
-        const off = new OffscreenCanvas(finalW, finalH);
-        const ctx = off.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(bitmap, 0, 0, finalW, finalH);
-          candidateFull = await off.convertToBlob({ type: 'image/jpeg', quality: jpegQuality });
-        }
-      } else {
-        const canvas = document.createElement('canvas');
-        canvas.width = finalW;
-        canvas.height = finalH;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(bitmap, 0, 0, finalW, finalH);
-          candidateFull = await canvasToJpegBlob(canvas, jpegQuality);
-        }
-      }
-      bitmap.close();
-
-      const useOptimized = Boolean(candidateFull && candidateFull.size < file.size * 0.92);
-      return {
-        width: useOptimized ? finalW : width,
-        height: useOptimized ? finalH : height,
-        thumbnailBlob: null,
-        optimizedBlob: useOptimized ? candidateFull : null,
-        optimizedContentType: useOptimized ? 'image/jpeg' : undefined,
-      };
-    } catch {
-      // Fall through to HTMLImageElement decoder
-    }
+  if (!optimizeFull) {
+    return { width: 0, height: 0, thumbnailBlob: null, optimizedBlob: null };
   }
+
+  return withDecodeSlot(async () => {
+    // Fast off-main-thread decode when supported (Chrome/Edge/Firefox/modern Safari)
+    if (typeof createImageBitmap === 'function') {
+      try {
+        const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+        const width = bitmap.width || 0;
+        const height = bitmap.height || 0;
+        const maxDim = Math.max(width, height);
+        const shouldOptimize = maxDim > maxFullDimension || file.size > 450 * 1024;
+
+        if (!shouldOptimize || width === 0 || height === 0) {
+          bitmap.close();
+          return { width, height, thumbnailBlob: null, optimizedBlob: null };
+        }
+
+        const scale = Math.min(1, maxFullDimension / maxDim);
+        const finalW = Math.max(1, Math.round(width * scale));
+        const finalH = Math.max(1, Math.round(height * scale));
+        let candidateFull: Blob | null = null;
+
+        if (typeof OffscreenCanvas !== 'undefined') {
+          const off = new OffscreenCanvas(finalW, finalH);
+          const ctx = off.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(bitmap, 0, 0, finalW, finalH);
+            candidateFull = await off.convertToBlob({ type: 'image/jpeg', quality: jpegQuality });
+          }
+        } else {
+          const canvas = document.createElement('canvas');
+          canvas.width = finalW;
+          canvas.height = finalH;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(bitmap, 0, 0, finalW, finalH);
+            candidateFull = await canvasToJpegBlob(canvas, jpegQuality);
+          }
+        }
+        bitmap.close();
+
+        const useOptimized = Boolean(candidateFull && candidateFull.size < file.size * 0.92);
+        return {
+          width: useOptimized ? finalW : width,
+          height: useOptimized ? finalH : height,
+          thumbnailBlob: null,
+          optimizedBlob: useOptimized ? candidateFull : null,
+          optimizedContentType: useOptimized ? 'image/jpeg' : undefined,
+        };
+      } catch {
+        // Fall through to HTMLImageElement decoder
+      }
+    }
 
   return new Promise((resolve) => {
     const objectUrl = URL.createObjectURL(file);
@@ -271,6 +293,7 @@ async function prepareImageForDrive(
       resolve({ width: 0, height: 0, thumbnailBlob: null, optimizedBlob: null });
     };
     img.src = objectUrl;
+  });
   });
 }
 
@@ -796,7 +819,32 @@ export async function finalizeAlbumAfterUploads(
   }
 }
 
-export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaItem> {
+export interface PendingMediaUpload {
+  id: string;
+  item: MediaItem;
+  payload: Record<string, unknown>;
+  originalBytes: number;
+  uploadedBytes: number;
+}
+
+export async function saveMediaBatch(records: PendingMediaUpload[]): Promise<void> {
+  if (records.length === 0) return;
+  const CHUNK_SIZE = 400; // Firestore batch limit is 500
+  for (let i = 0; i < records.length; i += CHUNK_SIZE) {
+    const chunk = records.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    for (const rec of chunk) {
+      batch.set(doc(db, 'media', rec.id), rec.payload);
+    }
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'media');
+    }
+  }
+}
+
+export async function uploadMediaToDriveOnly(input: UploadMediaInput): Promise<PendingMediaUpload> {
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error('You must be signed in as admin.');
   const token = requireDriveToken();
@@ -807,7 +855,6 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
     onProgress,
     optimizeImages = true,
     qualityMode,
-    deferAlbumUpdate = false,
   } = input;
   const resolvedMode: UploadQualityMode = qualityMode ?? (optimizeImages ? 'web' : 'original');
   const isVideo = file.type.startsWith('video/');
@@ -835,8 +882,8 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
 
   if (isImage) {
     const shouldOptimize = resolvedMode !== 'original';
-    const maxDim = resolvedMode === 'high' ? 2560 : 2048;
-    const jpegQ = resolvedMode === 'high' ? 0.85 : 0.8;
+    const maxDim = resolvedMode === 'high' ? 2560 : 1600;
+    const jpegQ = resolvedMode === 'high' ? 0.85 : 0.78;
     const prep = await prepareImageForDrive(file, shouldOptimize, maxDim, jpegQ);
     width = prep.width;
     height = prep.height;
@@ -864,7 +911,7 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
     isVideo,
     folderAlreadyPublic: isPublic,
     skipPublicPermission: !isPublic,
-    onProgress: (pct) => onProgress?.(Math.round(8 + pct * 0.84), 'uploading'),
+    onProgress: (pct) => onProgress?.(Math.round(8 + pct * 0.88), 'uploading'),
   });
 
   const thumbUploadPromise = videoThumbBlob
@@ -882,10 +929,9 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
 
   const [mainResult, thumbResult] = await Promise.all([mainUploadPromise, thumbUploadPromise]);
 
-  onProgress?.(94, 'saving');
-
   const thumbUrl = isVideo ? thumbResult?.thumbUrl || '' : mainResult.thumbUrl;
   const thumbStoragePath = isVideo ? thumbResult?.storagePath || '' : '';
+  const sizeBytes = Math.max(1, Math.round(uploadData.size));
 
   const payload = {
     albumId: album.id,
@@ -900,7 +946,7 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
     storagePath: mainResult.storagePath,
     thumbStoragePath,
     contentType: uploadContentType.slice(0, 80),
-    sizeBytes: Math.max(1, Math.round(uploadData.size)),
+    sizeBytes,
     width: Math.max(0, Math.round(width)),
     height: Math.max(0, Math.round(height)),
     visibility: input.visibility,
@@ -909,25 +955,35 @@ export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaIte
     updatedAt: serverTimestamp(),
   };
 
+  const now = new Date();
+  const created: MediaItem = {
+    id: mediaId,
+    ...payload,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  onProgress?.(98, 'saving');
+  return {
+    id: mediaId,
+    item: created,
+    payload,
+    originalBytes: file.size,
+    uploadedBytes: sizeBytes,
+  };
+}
+
+export async function uploadMediaFile(input: UploadMediaInput): Promise<MediaItem> {
+  const prepared = await uploadMediaToDriveOnly(input);
   try {
-    await setDoc(doc(db, 'media', mediaId), payload);
-
-    const now = new Date();
-    const created: MediaItem = {
-      id: mediaId,
-      ...payload,
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    if (!deferAlbumUpdate) {
-      await finalizeAlbumAfterUploads(album, 1, created);
+    await saveMediaBatch([prepared]);
+    if (!input.deferAlbumUpdate) {
+      await finalizeAlbumAfterUploads(input.album, 1, prepared.item);
     }
-
-    onProgress?.(100, 'saving');
-    return created;
+    input.onProgress?.(100, 'saving');
+    return prepared.item;
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `media/${mediaId}`);
+    handleFirestoreError(error, OperationType.CREATE, `media/${prepared.id}`);
   }
 }
 
