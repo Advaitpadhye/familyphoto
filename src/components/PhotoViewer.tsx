@@ -18,6 +18,7 @@ import type { MediaItem } from '../types/gallery';
 interface PhotoViewerProps {
   items: MediaItem[];
   currentIndex: number;
+  autoPlaySlideshow?: boolean;
   onClose: () => void;
   onChangeIndex: (index: number) => void;
   onOpenAlbum?: (albumId: string) => void;
@@ -28,12 +29,14 @@ const SLIDESHOW_INTERVAL_MS = 4500;
 export function PhotoViewer({
   items,
   currentIndex,
+  autoPlaySlideshow = false,
   onClose,
   onChangeIndex,
   onOpenAlbum,
 }: PhotoViewerProps) {
-  const [slideshowPlaying, setSlideshowPlaying] = useState(false);
+  const [slideshowPlaying, setSlideshowPlaying] = useState(autoPlaySlideshow);
   const [fullLoaded, setFullLoaded] = useState(false);
+  const [fullFallback, setFullFallback] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const touchStartX = useRef<number | null>(null);
   const touchEndX = useRef<number | null>(null);
@@ -51,9 +54,10 @@ export function PhotoViewer({
     onChangeIndex((currentIndex - 1 + items.length) % items.length);
   }, [currentIndex, hasMultiple, items.length, onChangeIndex]);
 
-  // Reset full-res loading state when slide changes
+  // Reset full-res loading & fallback state when slide changes
   useEffect(() => {
     setFullLoaded(false);
+    setFullFallback(false);
   }, [item?.id]);
 
   // Lock body scroll while viewer is open
@@ -326,11 +330,27 @@ export function PhotoViewer({
                 />
               )}
               <img
-                key={item.id}
-                src={item.url}
+                key={`${item.id}_${fullFallback ? 'fb' : 'full'}`}
+                src={
+                  fullFallback
+                    ? (() => {
+                        const driveId = extractDriveFileId(item.storagePath);
+                        return driveId
+                          ? `https://drive.google.com/thumbnail?id=${driveId}&sz=w2048`
+                          : item.thumbUrl || item.url;
+                      })()
+                    : item.url
+                }
                 alt={item.title || item.caption || item.albumTitle}
                 referrerPolicy="no-referrer"
                 onLoad={() => setFullLoaded(true)}
+                onError={() => {
+                  if (!fullFallback) {
+                    setFullFallback(true);
+                  } else {
+                    setFullLoaded(true);
+                  }
+                }}
                 className={`max-h-[calc(100vh-14rem)] max-w-full object-contain rounded-lg shadow-2xl transition-opacity duration-200 ${
                   !fullLoaded && item.thumbUrl ? 'absolute inset-0 m-auto opacity-0' : 'opacity-100'
                 }`}

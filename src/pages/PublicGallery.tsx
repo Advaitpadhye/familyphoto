@@ -7,6 +7,7 @@ import { SafeImage } from '../components/SafeImage';
 import { ShareActions } from '../components/ShareActions';
 import {
   ALBUM_SHARD_SIZE,
+  clearAlbumPageCache,
   fetchAlbumPage,
   formatMemoryDate,
 } from '../lib/galleryService';
@@ -43,7 +44,14 @@ export function PublicGallery({
 }: PublicGalleryProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<AlbumCategory | 'All'>('All');
-  const [viewerState, setViewerState] = useState<{ items: MediaItem[]; index: number } | null>(null);
+  const [viewerState, setViewerState] = useState<{
+    items: MediaItem[];
+    index: number;
+    autoPlaySlideshow?: boolean;
+  } | null>(null);
+  const [albumSearch, setAlbumSearch] = useState('');
+  const [albumTypeFilter, setAlbumTypeFilter] = useState<'all' | 'photo' | 'video'>('all');
+  const [albumSort, setAlbumSort] = useState<'newest' | 'oldest'>('newest');
   const [shardState, setShardState] = useState<{
     albumId: string;
     items: MediaItem[];
@@ -100,7 +108,10 @@ export function PublicGallery({
   );
 
   const loadFirstShard = useMemo(
-    () => async (album: Album) => {
+    () => async (album: Album, bypassCache = false) => {
+      if (bypassCache) {
+        clearAlbumPageCache(album.id);
+      }
       setShardState({
         albumId: album.id,
         items: [],
@@ -183,9 +194,36 @@ export function PublicGallery({
   const activeAlbumMedia =
     isCurrentShard && shardState.usingShards ? shardState.items : legacyAlbumMedia;
 
-  const openViewer = (items: MediaItem[], index: number) => {
+  const filteredAlbumMedia = useMemo(() => {
+    const q = albumSearch.trim().toLowerCase();
+    const filtered = activeAlbumMedia.filter((item) => {
+      if (albumTypeFilter !== 'all' && item.type !== albumTypeFilter) return false;
+      if (!q) return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        item.caption.toLowerCase().includes(q) ||
+        item.takenDate.toLowerCase().includes(q)
+      );
+    });
+    if (albumSort === 'oldest') {
+      return [...filtered].sort(
+        (a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0)
+      );
+    }
+    return [...filtered].sort(
+      (a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0)
+    );
+  }, [activeAlbumMedia, albumSearch, albumTypeFilter, albumSort]);
+
+  useEffect(() => {
+    setAlbumSearch('');
+    setAlbumTypeFilter('all');
+    setAlbumSort('newest');
+  }, [route.albumId]);
+
+  const openViewer = (items: MediaItem[], index: number, autoPlaySlideshow = false) => {
     if (items.length === 0) return;
-    setViewerState({ items, index });
+    setViewerState({ items, index, autoPlaySlideshow });
   };
 
   if (error) {
@@ -276,9 +314,19 @@ export function PublicGallery({
             </div>
 
             <div className="flex items-center gap-2.5 flex-wrap">
+              {filteredAlbumMedia.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => openViewer(filteredAlbumMedia, 0, true)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#faf8f4] bg-[#5e4b3a] hover:bg-[#493a2c] rounded-lg transition-colors cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                  <span>Play Slideshow</span>
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => loadFirstShard(activeAlbum)}
+                onClick={() => loadFirstShard(activeAlbum, true)}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#5e4b3a] bg-[#f2ede5] hover:bg-[#e7dfd3] rounded-lg transition-colors cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${activeAlbumLoading ? 'animate-spin' : ''}`} />
@@ -291,25 +339,101 @@ export function PublicGallery({
               />
             </div>
           </div>
+
+          {!activeAlbumLoading && activeAlbumMedia.length > 0 && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="relative flex-1 max-w-sm">
+                <Search
+                  className="w-4 h-4 text-[#887f74] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={albumSearch}
+                  onChange={(e) => setAlbumSearch(e.target.value)}
+                  placeholder="Search inside this album..."
+                  aria-label="Search inside this album"
+                  className="w-full pl-9 pr-8 py-2 text-sm bg-white border border-[#e4ddd2] rounded-lg text-[#26221e] placeholder:text-[#887f74] focus:outline-none focus:border-[#5e4b3a]"
+                />
+                {albumSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setAlbumSearch('')}
+                    aria-label="Clear album search"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-[#887f74] hover:text-[#26221e] cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#f2ede5]" role="group" aria-label="Filter media type">
+                  {(['all', 'photo', 'video'] as const).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => setAlbumTypeFilter(t)}
+                      className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                        albumTypeFilter === t
+                          ? 'bg-white text-[#26221e] shadow-xs'
+                          : 'text-[#655d54] hover:text-[#26221e]'
+                      }`}
+                    >
+                      {t === 'all' ? 'All' : t === 'photo' ? 'Photos' : 'Videos'}
+                    </button>
+                  ))}
+                </div>
+                <select
+                  value={albumSort}
+                  onChange={(e) => setAlbumSort(e.target.value as 'newest' | 'oldest')}
+                  aria-label="Sort order"
+                  className="px-3 py-1.5 text-xs font-medium bg-white border border-[#e4ddd2] rounded-lg text-[#26221e] cursor-pointer"
+                >
+                  <option value="newest">Newest first</option>
+                  <option value="oldest">Oldest first</option>
+                </select>
+              </div>
+            </div>
+          )}
         </div>
 
         <GalleryMasonry
-          items={activeAlbumMedia}
+          items={filteredAlbumMedia}
           loading={activeAlbumLoading}
           pageSize={40}
           showAlbumName={false}
-          onSelect={(idx) => openViewer(activeAlbumMedia, idx)}
+          onSelect={(idx) => openViewer(filteredAlbumMedia, idx)}
           emptyTitle={
-            activeAlbum.photoCount > 0
+            activeAlbumMedia.length > 0 && filteredAlbumMedia.length === 0
+              ? 'No matching memories in this album'
+              : activeAlbum.photoCount > 0
               ? 'No public memories loaded yet'
               : 'This album is waiting for its first memory'
           }
           emptySubtitle={
-            activeAlbum.photoCount > 0
+            activeAlbumMedia.length > 0 && filteredAlbumMedia.length === 0
+              ? 'Try clearing your search or switching back to All photos and videos.'
+              : activeAlbum.photoCount > 0
               ? 'Open Gallery Manager → Albums and click "Sync from Drive" to index all photos in this folder, or tap Refresh above.'
               : 'New photographs and videos uploaded to this album will appear here automatically.'
           }
         />
+
+        {activeAlbumMedia.length > 0 && filteredAlbumMedia.length === 0 && (
+          <div className="flex justify-center">
+            <button
+              type="button"
+              onClick={() => {
+                setAlbumSearch('');
+                setAlbumTypeFilter('all');
+              }}
+              className="px-4 py-2 text-xs font-medium text-[#26221e] bg-[#f2ede5] hover:bg-[#e7dfd3] rounded-lg cursor-pointer"
+            >
+              Reset Album Filters
+            </button>
+          </div>
+        )}
 
         {isCurrentShard && shardState.usingShards && shardState.hasMorePages && (
           <div className="pt-2 flex justify-center">
@@ -328,6 +452,7 @@ export function PublicGallery({
           <PhotoViewer
             items={viewerState.items}
             currentIndex={viewerState.index}
+            autoPlaySlideshow={viewerState.autoPlaySlideshow}
             onClose={() => setViewerState(null)}
             onChangeIndex={(index) => setViewerState((prev) => (prev ? { ...prev, index } : null))}
             onOpenAlbum={(albumId) => onNavigate(`/albums/${encodeURIComponent(albumId)}`)}

@@ -2,8 +2,9 @@ import { useCallback, useEffect, useState } from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Footer } from './components/Footer';
 import { Header } from './components/Header';
-import { getReadableErrorMessage, testConnection } from './lib/firebase';
+import { getReadableErrorMessage, isQuotaError } from './lib/firebase';
 import {
+  clearAlbumPageCache,
   fetchPublicAlbums,
   fetchPublicMedia,
   fetchSiteSettings,
@@ -18,6 +19,63 @@ import {
   type SiteSettings,
 } from './types/gallery';
 
+const GALLERY_CACHE_KEY = 'ofm_public_gallery_cache_v1';
+const GALLERY_CACHE_TTL_MS = 15 * 60 * 1000;
+
+interface CachedGalleryPayload {
+  savedAt: number;
+  settings: SiteSettings;
+  albums: Album[];
+  media: MediaItem[];
+}
+
+function reviveDates<T extends { createdAt?: unknown; updatedAt?: unknown }>(item: T): T {
+  const toDateObj = (v: unknown): Date | null => {
+    if (!v) return null;
+    if (v instanceof Date) return v;
+    if (typeof v === 'string' || typeof v === 'number') {
+      const d = new Date(v);
+      return Number.isNaN(d.getTime()) ? null : d;
+    }
+    return null;
+  };
+  return {
+    ...item,
+    createdAt: toDateObj(item.createdAt),
+    updatedAt: toDateObj(item.updatedAt),
+  };
+}
+
+function readGalleryCache(): CachedGalleryPayload | null {
+  try {
+    const raw = window.localStorage.getItem(GALLERY_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedGalleryPayload>;
+    if (!parsed || typeof parsed.savedAt !== 'number' || !Array.isArray(parsed.albums)) {
+      return null;
+    }
+    return {
+      savedAt: parsed.savedAt,
+      settings: parsed.settings ? { ...DEFAULT_SITE_SETTINGS, ...parsed.settings } : DEFAULT_SITE_SETTINGS,
+      albums: parsed.albums.map((a) => reviveDates(a)),
+      media: Array.isArray(parsed.media) ? parsed.media.map((m) => reviveDates(m)) : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeGalleryCache(payload: Omit<CachedGalleryPayload, 'savedAt'>): void {
+  try {
+    window.localStorage.setItem(
+      GALLERY_CACHE_KEY,
+      JSON.stringify({ savedAt: Date.now(), ...payload })
+    );
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
 function GalleryApp() {
   const { route, navigate } = useRouter();
   const [settings, setSettings] = useState<SiteSettings>(DEFAULT_SITE_SETTINGS);
@@ -25,32 +83,106 @@ function GalleryApp() {
   const [media, setMedia] = useState<MediaItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [snapshotNotice, setSnapshotNotice] = useState<string | null>(null);
 
-  useEffect(() => {
-    testConnection();
-  }, []);
+  const loadPublicGallery = useCallback(async (forceRefresh = false) => {
+    const cached = readGalleryCache();
+    const cacheFresh = Boolean(cached && Date.now() - cached.savedAt < GALLERY_CACHE_TTL_MS);
 
-  const loadPublicGallery = useCallback(async () => {
-    setLoading(true);
+    if (cached) {
+      setSettings(cached.settings);
+      setAlbums(cached.albums);
+      setMedia(cached.media);
+      setError(null);
+      if (!forceRefresh && cacheFresh) {
+        setLoading(false);
+        return;
+      }
+    }
+
+    if (forceRefresh) {
+      clearAlbumPageCache();
+    }
+
+    setLoading(!cached);
     setError(null);
     try {
-      const [siteData, albumData, mediaData] = await Promise.all([
+      const [siteRes, albumRes, mediaRes] = await Promise.allSettled([
         fetchSiteSettings(),
         fetchPublicAlbums(),
-        fetchPublicMedia(200),
+        fetchPublicMedia(24),
       ]);
-      setSettings(siteData);
-      setAlbums(albumData);
-      setMedia(mediaData);
+
+      const nextSettings =
+        siteRes.status === 'fulfilled'
+          ? siteRes.value
+          : cached?.settings ?? DEFAULT_SITE_SETTINGS;
+      const nextAlbums =
+        albumRes.status === 'fulfilled' ? albumRes.value : cached?.albums ?? [];
+      const nextMedia =
+        mediaRes.status === 'fulfilled' ? mediaRes.value : cached?.media ?? [];
+
+      const allFailed =
+        siteRes.status === 'rejected' &&
+        albumRes.status === 'rejected' &&
+        mediaRes.status === 'rejected';
+      const albumsFailed = albumRes.status === 'rejected';
+
+      if ((allFailed || albumsFailed) && !cached) {
+        const firstErr =
+          (albumRes.status === 'rejected' ? albumRes.reason : null) ||
+          (mediaRes.status === 'rejected' ? mediaRes.reason : null) ||
+          (siteRes.status === 'rejected' ? siteRes.reason : null);
+        setError(getReadableErrorMessage(firstErr));
+        return;
+      }
+
+      if (siteRes.status === 'fulfilled' || albumRes.status === 'fulfilled' || mediaRes.status === 'fulfilled') {
+        setSettings(nextSettings);
+        setAlbums(nextAlbums);
+        setMedia(nextMedia);
+        if (albumRes.status === 'fulfilled') {
+          setSnapshotNotice(null);
+          writeGalleryCache({
+            settings: nextSettings,
+            albums: nextAlbums,
+            media: nextMedia,
+          });
+        } else if (cached) {
+          const reason = albumRes.status === 'rejected' ? albumRes.reason : null;
+          setSnapshotNotice(
+            isQuotaError(reason)
+              ? 'Showing your last saved gallery snapshot — daily database quota resets at midnight Pacific time.'
+              : 'Showing your last saved gallery snapshot while reconnecting.'
+          );
+        }
+      }
+
+      // If quota hit on a partial fetch and we had no cached albums, inform clearly
+      if (
+        !cached &&
+        albumsFailed &&
+        isQuotaError(albumRes.status === 'rejected' ? albumRes.reason : null)
+      ) {
+        setError(getReadableErrorMessage(albumRes.status === 'rejected' ? albumRes.reason : null));
+      }
     } catch (err) {
-      setError(getReadableErrorMessage(err));
+      if (!cached) {
+        setError(getReadableErrorMessage(err));
+      } else {
+        setSnapshotNotice(
+          isQuotaError(err)
+            ? 'Showing your last saved gallery snapshot — daily database quota resets at midnight Pacific time.'
+            : 'Showing your last saved gallery snapshot while reconnecting.'
+        );
+      }
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    loadPublicGallery();
+    loadPublicGallery(false);
   }, [loadPublicGallery]);
 
   useEffect(() => {
@@ -64,8 +196,18 @@ function GalleryApp() {
     return (
       <AdminPanel
         settings={settings}
-        onSettingsUpdated={(next) => setSettings(next)}
-        onPublicDataChanged={loadPublicGallery}
+        onSettingsUpdated={(next) => {
+          setSettings(next);
+          const cached = readGalleryCache();
+          if (cached) {
+            writeGalleryCache({
+              settings: next,
+              albums: cached.albums,
+              media: cached.media,
+            });
+          }
+        }}
+        onPublicDataChanged={() => loadPublicGallery(true)}
         onBackToGallery={() => navigate('/')}
       />
     );
@@ -78,6 +220,20 @@ function GalleryApp() {
         route={route}
         onNavigate={navigate}
       />
+      {snapshotNotice && (
+        <div className="bg-[#f7f0e4] border-b border-[#dfd1bc] text-[#5e4b3a] text-xs px-5 py-2.5">
+          <div className="max-w-[1280px] mx-auto flex flex-wrap items-center justify-between gap-2">
+            <span>{snapshotNotice}</span>
+            <button
+              type="button"
+              onClick={() => loadPublicGallery(true)}
+              className="font-medium underline underline-offset-2 hover:text-[#26221e] cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      )}
       <div className="flex-1">
         <PublicGallery
           route={route}
@@ -87,7 +243,7 @@ function GalleryApp() {
           loading={loading}
           error={error}
           onNavigate={navigate}
-          onRetry={loadPublicGallery}
+          onRetry={() => loadPublicGallery(true)}
         />
       </div>
       <Footer familyName={settings.familyName} onNavigate={navigate} />

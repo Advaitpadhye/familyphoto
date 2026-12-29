@@ -9,7 +9,7 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { clearDriveFolderCache } from './driveStorage';
 
@@ -163,12 +163,13 @@ export function handleFirestoreError(
 
 export function isQuotaError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
-  return msg.toLowerCase().includes('quota exceeded');
+  const lower = msg.toLowerCase();
+  return lower.includes('quota exceeded') || lower.includes('resource-exhausted');
 }
 
 export function getReadableErrorMessage(error: unknown): string {
   if (isQuotaError(error)) {
-    return 'Daily database quota has been reached. Quota resets daily at midnight Pacific time.';
+    return 'Daily database quota has been reached (50,000 free reads/day). It resets automatically at midnight Pacific time.';
   }
   const raw = error instanceof Error ? error.message : String(error);
   try {
@@ -197,16 +198,7 @@ export function getReadableErrorMessage(error: unknown): string {
   return raw;
 }
 
-// Startup Firestore connection check
-let connectionChecked = false;
+// Keep export for callers without spending an extra Firestore read on every page load
 export async function testConnection(): Promise<void> {
-  if (connectionChecked) return;
-  connectionChecked = true;
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
-  }
+  return;
 }

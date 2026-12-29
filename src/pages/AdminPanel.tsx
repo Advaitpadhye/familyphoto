@@ -607,7 +607,15 @@ function UploadSection({
   const [etaText, setEtaText] = useState('');
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const cancelRef = useRef(false);
+
+  useEffect(() => {
+    if (folderInputRef.current) {
+      folderInputRef.current.setAttribute('webkitdirectory', '');
+      folderInputRef.current.setAttribute('directory', '');
+    }
+  }, []);
 
   useEffect(() => {
     if (!selectedAlbumId && albums.length > 0) {
@@ -698,9 +706,12 @@ function UploadSection({
     let flushedCount = 0;
     let coverSaved = Boolean(album.coverUrl);
     let shardPageHint = Math.floor(Math.max(0, album.photoCount - 1) / ALBUM_SHARD_SIZE);
+    let mediaPreviewWrites = 0;
+    const isBulkBatch = pending.length > 25;
     let flushPromise: Promise<void> = Promise.resolve();
 
-    // Flush Firestore metadata + compact albumPages shard index every 25 files so large uploads never lose progress
+    // Flush Firestore compact albumPages shard index every 25 files.
+    // In bulk batches (>25), keep Recent/media writes capped at 25 so 5,000+ uploads use ~95% fewer Firestore writes.
     const scheduleFlush = (force = false) => {
       if (pendingSaves.length === 0) return;
       if (!force && pendingSaves.length < 25) return;
@@ -711,8 +722,20 @@ function UploadSection({
         : null;
       if (firstCover) coverSaved = true;
       flushedCount += batchToWrite.length;
+      const recordsForMediaCollection = isBulkBatch
+        ? batchToWrite.filter((b) => {
+            if (b.item.visibility === 'hidden') return true;
+            if (mediaPreviewWrites < 25) {
+              mediaPreviewWrites += 1;
+              return true;
+            }
+            return false;
+          })
+        : batchToWrite;
       flushPromise = flushPromise.then(async () => {
-        await saveMediaBatch(batchToWrite);
+        if (recordsForMediaCollection.length > 0) {
+          await saveMediaBatch(recordsForMediaCollection);
+        }
         shardPageHint = await appendItemsToAlbumShards(
           album,
           batchToWrite.map((b) => b.item),
@@ -980,15 +1003,48 @@ function UploadSection({
           }}
           className="hidden"
         />
+        <input
+          ref={folderInputRef}
+          type="file"
+          multiple
+          accept="image/*,video/*"
+          onChange={(e) => {
+            if (e.target.files) addFiles(e.target.files);
+            e.target.value = '';
+          }}
+          className="hidden"
+        />
         <Upload className="w-8 h-8 text-[#5e4b3a] mx-auto mb-3 stroke-[1.5]" />
         <p className="font-serif-display text-2xl text-[#26221e]">
-          Drop photos or videos here
+          Drop photos, videos, or pick an entire folder
         </p>
-        <p className="text-sm text-[#655d54] mt-1">
+        <p className="text-sm text-[#655d54] mt-1 max-w-xl mx-auto">
           {driveConnected
-            ? `Up to ${MAX_ALBUM_PHOTOS.toLocaleString()} items per album — files upload straight into your Google Drive "Our Family Memories" folder.`
-            : 'Select your files now, then click "Connect Google Drive" above to start uploading.'}
+            ? `Up to ${MAX_ALBUM_PHOTOS.toLocaleString()} items per album — large batches auto-use compact indexing to stay fast and protect your free daily quota.`
+            : 'Select your files or folder now, then click "Connect Google Drive" above to start uploading.'}
         </p>
+        <div className="mt-5 flex items-center justify-center gap-3 flex-wrap">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              fileInputRef.current?.click();
+            }}
+            className="px-4 py-2 text-xs font-medium text-[#faf8f4] bg-[#5e4b3a] hover:bg-[#493a2c] rounded-lg transition-colors cursor-pointer"
+          >
+            Select Photos / Videos
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              folderInputRef.current?.click();
+            }}
+            className="px-4 py-2 text-xs font-medium text-[#26221e] bg-[#f2ede5] hover:bg-[#e7dfd3] rounded-lg transition-colors cursor-pointer"
+          >
+            Select Entire Folder
+          </button>
+        </div>
       </div>
 
       {queue.length > 0 && (
@@ -1282,6 +1338,34 @@ function AlbumsSection({
     }
   };
 
+  const handleSyncAllAlbums = async () => {
+    if (albums.length === 0 || syncingAlbumId !== null) return;
+    let totalSynced = 0;
+    let albumsSynced = 0;
+    try {
+      for (const album of albums) {
+        setSyncingAlbumId(album.id);
+        setSyncStatus(`Syncing ${albumsSynced + 1}/${albums.length}...`);
+        const res = await syncAlbumFromDrive(album, (msg) =>
+          setSyncStatus(`${albumsSynced + 1}/${albums.length}: ${msg}`)
+        );
+        totalSynced += res.totalFound;
+        albumsSynced += 1;
+      }
+      await onChanged();
+      showNotice(
+        'success',
+        `Synced ${albumsSynced} album${albumsSynced === 1 ? '' : 's'} (${totalSynced.toLocaleString()} total items) from Google Drive.`
+      );
+    } catch (err) {
+      if (err instanceof DriveAuthError) onDriveAuthFailure();
+      showNotice('error', getReadableErrorMessage(err));
+    } finally {
+      setSyncingAlbumId(null);
+      setSyncStatus('');
+    }
+  };
+
   const handleDelete = async (album: Album) => {
     try {
       const albumMedia = media.filter((m) => m.albumId === album.id);
@@ -1395,9 +1479,22 @@ function AlbumsSection({
 
       {/* Existing Albums List */}
       <div className="space-y-4">
-        <h2 className="font-serif-display text-2xl text-[#26221e]">
-          Existing Albums ({albums.length})
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="font-serif-display text-2xl text-[#26221e]">
+            Existing Albums ({albums.length})
+          </h2>
+          {albums.length > 0 && (
+            <button
+              type="button"
+              disabled={syncingAlbumId !== null}
+              onClick={handleSyncAllAlbums}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#5e4b3a] bg-[#f2ede5] hover:bg-[#e7dfd3] rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingAlbumId !== null ? 'animate-spin' : ''}`} />
+              <span>{syncingAlbumId !== null ? syncStatus || 'Syncing...' : 'Sync All Albums'}</span>
+            </button>
+          )}
+        </div>
 
         {albums.length === 0 ? (
           <p className="text-sm text-[#655d54]">No albums yet. Create one above to start organizing photos.</p>

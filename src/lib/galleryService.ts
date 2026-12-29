@@ -448,7 +448,7 @@ export async function fetchPublicAlbums(): Promise<Album[]> {
   }
 }
 
-export async function fetchPublicMedia(maxCount = 200): Promise<MediaItem[]> {
+export async function fetchPublicMedia(maxCount = 24): Promise<MediaItem[]> {
   const path = 'media';
   try {
     const pageSize = Math.min(1000, Math.max(1, maxCount));
@@ -553,15 +553,38 @@ function expandShardEntry(
   };
 }
 
+const albumPageMemoryCache = new Map<
+  string,
+  { items: MediaItem[]; exists: boolean; rawCount: number; cachedAt: number }
+>();
+const ALBUM_PAGE_CACHE_TTL_MS = 10 * 60 * 1000;
+
+export function clearAlbumPageCache(albumId?: string): void {
+  if (!albumId) {
+    albumPageMemoryCache.clear();
+    return;
+  }
+  const prefix = `${albumId}_p`;
+  for (const key of albumPageMemoryCache.keys()) {
+    if (key.startsWith(prefix)) albumPageMemoryCache.delete(key);
+  }
+}
+
 export async function fetchAlbumPage(
   album: Album,
   pageIndex: number
 ): Promise<{ items: MediaItem[]; exists: boolean; rawCount: number }> {
   const pageId = albumPageDocId(album.id, pageIndex);
+  const cached = albumPageMemoryCache.get(pageId);
+  if (cached && Date.now() - cached.cachedAt < ALBUM_PAGE_CACHE_TTL_MS) {
+    return { items: cached.items, exists: cached.exists, rawCount: cached.rawCount };
+  }
   try {
     const snap = await getDoc(doc(db, 'albumPages', pageId));
     if (!snap.exists()) {
-      return { items: [], exists: false, rawCount: 0 };
+      const result = { items: [], exists: false, rawCount: 0 };
+      albumPageMemoryCache.set(pageId, { ...result, cachedAt: Date.now() });
+      return result;
     }
     const data = snap.data();
     const rawItems = Array.isArray(data.items) ? (data.items as AlbumPageEntry[]) : [];
@@ -569,7 +592,9 @@ export async function fetchAlbumPage(
     const items = rawItems
       .filter((entry) => entry && typeof entry.i === 'string' && entry.i.length > 0)
       .map((entry, idx) => expandShardEntry(entry, album, pageIndex, idx, vis));
-    return { items, exists: true, rawCount: rawItems.length };
+    const result = { items, exists: true, rawCount: rawItems.length };
+    albumPageMemoryCache.set(pageId, { ...result, cachedAt: Date.now() });
+    return result;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.toLowerCase().includes('missing or insufficient permissions')) {
@@ -657,6 +682,7 @@ export async function appendItemsToAlbumShards(
     if (queue.length > 0) pageIndex += 1;
   }
 
+  clearAlbumPageCache(album.id);
   return pageIndex;
 }
 
@@ -785,6 +811,7 @@ export async function syncAlbumFromDrive(
     handleFirestoreError(error, OperationType.UPDATE, `albums/${album.id}`);
   }
 
+  clearAlbumPageCache(album.id);
   return { totalFound: entries.length, pagesWritten: chunks.length };
 }
 
@@ -802,7 +829,7 @@ export async function fetchAllAlbumsAdmin(): Promise<Album[]> {
   }
 }
 
-export async function fetchAllMediaAdmin(maxCount = 500): Promise<MediaItem[]> {
+export async function fetchAllMediaAdmin(maxCount = 100): Promise<MediaItem[]> {
   const path = 'media';
   try {
     const pageSize = Math.min(1000, Math.max(1, maxCount));
