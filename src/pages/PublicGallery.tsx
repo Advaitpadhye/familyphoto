@@ -60,6 +60,7 @@ export function PublicGallery({
     usingShards: boolean;
     loading: boolean;
     loadingMore: boolean;
+    quotaError?: boolean;
   }>({
     albumId: '',
     items: [],
@@ -68,6 +69,7 @@ export function PublicGallery({
     usingShards: false,
     loading: false,
     loadingMore: false,
+    quotaError: false,
   });
 
   const heroImageSrc = settings.coverPhotoUrl || DEFAULT_HERO_COVER;
@@ -133,6 +135,7 @@ export function PublicGallery({
           usingShards: true,
           loading: false,
           loadingMore: false,
+          quotaError: false,
         });
       } else {
         setShardState({
@@ -143,6 +146,7 @@ export function PublicGallery({
           usingShards: false,
           loading: false,
           loadingMore: false,
+          quotaError: Boolean(res.quotaError),
         });
       }
     },
@@ -398,6 +402,26 @@ export function PublicGallery({
           )}
         </div>
 
+        {isCurrentShard &&
+          !activeAlbumLoading &&
+          !shardState.usingShards &&
+          !shardState.quotaError &&
+          activeAlbum.photoCount > activeAlbumMedia.length &&
+          activeAlbumMedia.length > 0 && (
+            <div className="rounded-xl border border-[#dfd1bc] bg-[#f7f0e4] px-4 py-3 text-xs text-[#5e4b3a] flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Showing {activeAlbumMedia.length} of {activeAlbum.photoCount.toLocaleString()} memories. Tap <strong>Refresh</strong> after syncing this folder from Google Drive to display all of them here.
+              </span>
+              <button
+                type="button"
+                onClick={() => loadFirstShard(activeAlbum, true)}
+                className="font-medium underline underline-offset-2 hover:text-[#26221e] cursor-pointer"
+              >
+                Refresh
+              </button>
+            </div>
+          )}
+
         <GalleryMasonry
           items={filteredAlbumMedia}
           loading={activeAlbumLoading}
@@ -405,14 +429,18 @@ export function PublicGallery({
           showAlbumName={false}
           onSelect={(idx) => openViewer(filteredAlbumMedia, idx)}
           emptyTitle={
-            activeAlbumMedia.length > 0 && filteredAlbumMedia.length === 0
+            isCurrentShard && shardState.quotaError
+              ? 'Daily database quota reached'
+              : activeAlbumMedia.length > 0 && filteredAlbumMedia.length === 0
               ? 'No matching memories in this album'
               : activeAlbum.photoCount > 0
               ? 'No public memories loaded yet'
               : 'This album is waiting for its first memory'
           }
           emptySubtitle={
-            activeAlbumMedia.length > 0 && filteredAlbumMedia.length === 0
+            isCurrentShard && shardState.quotaError
+              ? 'Your photos are safe in Google Drive. Free daily database reads reset at midnight Pacific time — please try Refresh again later.'
+              : activeAlbumMedia.length > 0 && filteredAlbumMedia.length === 0
               ? 'Try clearing your search or switching back to All photos and videos.'
               : activeAlbum.photoCount > 0
               ? 'Open Gallery Manager → Albums and click "Sync from Drive" to index all photos in this folder, or tap Refresh above.'

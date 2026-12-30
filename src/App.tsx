@@ -87,9 +87,12 @@ function GalleryApp() {
 
   const loadPublicGallery = useCallback(async (forceRefresh = false) => {
     const cached = readGalleryCache();
-    const cacheFresh = Boolean(cached && Date.now() - cached.savedAt < GALLERY_CACHE_TTL_MS);
+    const cacheHasData = Boolean(cached && cached.albums.length > 0);
+    const cacheFresh = Boolean(
+      cacheHasData && cached && Date.now() - cached.savedAt < GALLERY_CACHE_TTL_MS
+    );
 
-    if (cached) {
+    if (cacheHasData && cached) {
       setSettings(cached.settings);
       setAlbums(cached.albums);
       setMedia(cached.media);
@@ -104,7 +107,7 @@ function GalleryApp() {
       clearAlbumPageCache();
     }
 
-    setLoading(!cached);
+    setLoading(!cacheHasData);
     setError(null);
     try {
       const [siteRes, albumRes, mediaRes] = await Promise.allSettled([
@@ -128,7 +131,7 @@ function GalleryApp() {
         mediaRes.status === 'rejected';
       const albumsFailed = albumRes.status === 'rejected';
 
-      if ((allFailed || albumsFailed) && !cached) {
+      if ((allFailed || albumsFailed) && !cacheHasData) {
         const firstErr =
           (albumRes.status === 'rejected' ? albumRes.reason : null) ||
           (mediaRes.status === 'rejected' ? mediaRes.reason : null) ||
@@ -143,12 +146,14 @@ function GalleryApp() {
         setMedia(nextMedia);
         if (albumRes.status === 'fulfilled') {
           setSnapshotNotice(null);
-          writeGalleryCache({
-            settings: nextSettings,
-            albums: nextAlbums,
-            media: nextMedia,
-          });
-        } else if (cached) {
+          if (nextAlbums.length > 0) {
+            writeGalleryCache({
+              settings: nextSettings,
+              albums: nextAlbums,
+              media: nextMedia,
+            });
+          }
+        } else if (cacheHasData) {
           const reason = albumRes.status === 'rejected' ? albumRes.reason : null;
           setSnapshotNotice(
             isQuotaError(reason)
@@ -160,14 +165,14 @@ function GalleryApp() {
 
       // If quota hit on a partial fetch and we had no cached albums, inform clearly
       if (
-        !cached &&
+        !cacheHasData &&
         albumsFailed &&
         isQuotaError(albumRes.status === 'rejected' ? albumRes.reason : null)
       ) {
         setError(getReadableErrorMessage(albumRes.status === 'rejected' ? albumRes.reason : null));
       }
     } catch (err) {
-      if (!cached) {
+      if (!cacheHasData) {
         setError(getReadableErrorMessage(err));
       } else {
         setSnapshotNotice(

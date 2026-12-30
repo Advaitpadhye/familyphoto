@@ -573,18 +573,17 @@ export function clearAlbumPageCache(albumId?: string): void {
 export async function fetchAlbumPage(
   album: Album,
   pageIndex: number
-): Promise<{ items: MediaItem[]; exists: boolean; rawCount: number }> {
+): Promise<{ items: MediaItem[]; exists: boolean; rawCount: number; quotaError?: boolean }> {
   const pageId = albumPageDocId(album.id, pageIndex);
   const cached = albumPageMemoryCache.get(pageId);
-  if (cached && Date.now() - cached.cachedAt < ALBUM_PAGE_CACHE_TTL_MS) {
+  if (cached && cached.exists && Date.now() - cached.cachedAt < ALBUM_PAGE_CACHE_TTL_MS) {
     return { items: cached.items, exists: cached.exists, rawCount: cached.rawCount };
   }
   try {
     const snap = await getDoc(doc(db, 'albumPages', pageId));
     if (!snap.exists()) {
-      const result = { items: [], exists: false, rawCount: 0 };
-      albumPageMemoryCache.set(pageId, { ...result, cachedAt: Date.now() });
-      return result;
+      // Do NOT cache missing pages so newly synced/uploaded shards appear immediately
+      return { items: [], exists: false, rawCount: 0 };
     }
     const data = snap.data();
     const rawItems = Array.isArray(data.items) ? (data.items as AlbumPageEntry[]) : [];
@@ -597,7 +596,11 @@ export async function fetchAlbumPage(
     return result;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.toLowerCase().includes('missing or insufficient permissions')) {
+    const lower = msg.toLowerCase();
+    if (lower.includes('quota exceeded') || lower.includes('resource-exhausted')) {
+      return { items: [], exists: false, rawCount: 0, quotaError: true };
+    }
+    if (lower.includes('missing or insufficient permissions')) {
       return { items: [], exists: false, rawCount: 0 };
     }
     console.warn(`Could not read album page ${pageId}:`, err);
